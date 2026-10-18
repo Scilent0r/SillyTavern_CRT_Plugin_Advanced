@@ -29,6 +29,8 @@ Use MemoryBooks for "what happened three chapters ago." Use this for "does the m
 - Gives you a freeform "World Notes" box for setting/era/location facts that have nothing to do with any one character.
 - All of it lives in your chat's own save file. Nothing external, nothing that gets left behind when you switch chats.
 
+<img width="2367" height="2302" alt="VST_feature_flowchart drawio" src="https://github.com/user-attachments/assets/4c870b02-68b7-444a-b56b-8b5d1851097c" />
+
 ## Install
 
 1. Copy the `character-registry-tracker` folder into your SillyTavern `extensions` folder.
