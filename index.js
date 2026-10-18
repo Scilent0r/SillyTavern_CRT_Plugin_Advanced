@@ -1,2130 +1,4180 @@
-// Character Registry Tracker (CCT v2)
-// Auto-maintained per-character fact registry that survives KoboldCPP/SillyTavern
-// reboots by living in chat metadata (saved to disk with the chat) instead of
-// relying on the model's context window or hand-authored World Info entries.
-//
-// Every field is dynamic (freely overwritten on each extraction pass) unless
-// you manually lock it. Locking a field doesn't stop it from ever being
-// filled — it just means a later proposal that DISAGREES with the current
-// value gets queued as a conflict for you to accept/reject, instead of being
-// applied silently or blocked silently.
-//
-// See README.md for the full design rationale.
-
+/**
+ * FF5 Verified State Tracker (VST) v0.16.0
+ * "The model narrates. A second call fills a forced template. The plugin disposes."
+ *
+ * Architecture
+ *  0. PRE-FLIGHT  - (dice system, optional) before the main call a judge lists the checks the reply will need: the player's
+ *                   action plus up to 2 NPC actions. The plugin rolls each d20 with JS RNG and freezes the results per user
+ *                   message; the main call is told the outcomes up front, so a roll is never decided after the story.
+ *  1. MAIN call   - the creative model writes ONLY the story. It is given a read-only ledger,
+ *                   plugin-rolled dice and pre-resolved outcomes. It never writes state.
+ *  2. EXTRACT call- after the reply, a separate low-temperature call receives the ledger, the new
+ *                   reply and a forced JSON template (one block per enabled module) and fills it.
+ *  3. ENGINE      - the filled template is normalized into proposals and validated by deterministic
+ *                   engines (caps, bond math, dice, presence checks). Only validated changes commit.
+ *  State lives in chat metadata, with per-message snapshots for swipe / edit / delete rollback.
+ *  RPG LEVELS (opt-in module "levels"): the extractor only classifies fights and work; the engine alone computes levels and XP
+ *                   (combat is the main source, work is tiny and capped, quests pay nothing, levels never drop by game mechanics).
+ */
 import { getContext, extension_settings } from '../../../extensions.js';
-import { eventSource, event_types, extension_prompt_roles, extension_prompt_types } from '../../../../script.js';
+import { eventSource, event_types, extension_prompt_roles, extension_prompt_types, saveSettingsDebounced } from '../../../../script.js';
 
-const MODULE_NAME = 'character_registry_tracker';
-const EXT_PROMPT_KEY = 'CRT_REGISTRY_BLOCK';
-const WORLD_NOTES_PROMPT_KEY = 'CRT_WORLD_NOTES_BLOCK';
-const CRITICAL_FACTS_PROMPT_KEY = 'CRT_CRITICAL_FACTS_BLOCK';
+const MODULE_NAME = 'ff5_verified_tracker';
+const EXT_PROMPT_KEY = 'FF5_VST_STATE';
+const STATE_VERSION = 2;
+const $ = typeof window !== 'undefined' ? window.jQuery : null;
 
-// In-memory only (not persisted) — which entities are EXPANDED in the UI.
-// Opt-in (rather than opt-out/collapsedEntityNames) so every character,
-// old or newly added, defaults to collapsed — the sensible default once a
-// roster gets past a couple of characters. Purely a display preference, not
-// data, so it doesn't need to survive a page reload the way locks/fields do.
-const expandedEntityNames = new Set();
-
-// Purely cosmetic grouping for the UI.
-const IDENTITY_FIELDS = ['name', 'sex', 'age', 'pronouns', 'species', 'height', 'physique'];
-const STATE_FIELDS = ['relationship_to_user', 'weight', 'status'];
-const ALL_FIELDS = [...IDENTITY_FIELDS, ...STATE_FIELDS];
-const SEX_OPTIONS = ['', 'male', 'female']; // '' = unset
-const MAX_KEY_FACTS = 12; // soft cap — oldest dropped on overflow, see mergeKeyFacts
-
-// Fields that essentially never legitimately change mid-campaign. When
-// autoLockIdentityFields is on (default), setting one of these for the
-// FIRST time — extracted or manual — locks it automatically, so later drift
-// has to go through the conflict queue instead of silently overwriting it.
-// Deliberately excludes height/weight/physique: those genuinely can change
-// (growth, injury, transformation) and relationship_to_user, which is
-// expected to evolve by design.
-const AUTO_LOCK_FIELDS = ['name', 'sex', 'pronouns', 'species'];
-
-// Stencil for the standalone Height Comparison export is fully automatic
-// (sex-based, see pickStencilForExport) — no per-character manual override.
-const DEFAULT_STENCIL = 'figure'; // fallback when sex isn't set
-
-// Cycled deterministically by export order so entries land on distinct
-// colors without needing a color picker in this UI.
-const EXPORT_COLOR_PALETTE = ['#2E5C8A', '#B5502F', '#3E7A4C', '#C79A2E', '#6B4E8A', '#5B6B7B', '#1D3E5C', '#8A2E4E'];
-
-// ---------------------------------------------------------------------------
-// Inter-character relationships — a shared graph, not a per-character field.
-//
-// Why: relationship_to_user works fine because there's only ever one "other
-// party" (the user), so a single string field per character never
-// contradicts itself. Relationships BETWEEN tracked characters have no such
-// guarantee — two independent free-text facts ("Halfrun's child: Runa" on
-// one card, "Runa's parent: Halfrun" on another) can drift apart across
-// extraction passes, and previously the only place for this kind of fact was
-// key_facts, an array that used to get wholesale-replaced (not merged) every
-// pass — since fixed to be append-only (see mergeKeyFacts), but relationships
-// still needed their own structure since key_facts has no concept of TWO
-// characters sharing one fact, only "things true about this one character".
-// That mismatch is the actual mechanism behind parents/children getting mixed up.
-//
-// Fix: one canonical edge per relationship, stored once at the registry
-// level (not owned by either character), with a fixed small vocabulary of
-// types so a small/finetuned model has an unambiguous, bounded choice rather
-// than open-ended prose. Both directions are derived from the SAME edge at
-// render time — there is nothing for two copies to disagree about, because
-// there's only ever one copy. A canonical dedup key means re-extracting the
-// same real-world fact updates the one existing edge instead of spawning a
-// contradictory duplicate.
-// ---------------------------------------------------------------------------
-
-const RELATIONSHIP_TYPES = ['parent_child', 'spouse', 'sibling', 'other'];
-const RELATIONSHIP_TYPE_LABELS = {
-    parent_child: 'Parent / Child',
-    spouse: 'Spouse',
-    sibling: 'Sibling',
-    other: 'Other (custom label)',
-};
-
-// Canonical, direction-aware dedup key. parent_child and "other" are
-// directional (order matters); spouse/sibling are symmetric (sorted so
-// A-B and B-A land on the same edge).
-function relationshipKey(rel) {
-    if (rel.type === 'parent_child') return `parent_child:${rel.parent}>${rel.child}`;
-    if (rel.type === 'other') return `other:${rel.a}>${rel.b}`;
-    const pair = [rel.a, rel.b].sort();
-    return `${rel.type}:${pair[0]}|${pair[1]}`;
-}
-
-function relationshipParticipants(rel) {
-    if (rel.type === 'parent_child') return [rel.parent, rel.child];
-    return [rel.a, rel.b];
-}
-
-// The actual text a model (or a person) reads. Both directions are stated
-// explicitly for asymmetric types rather than left for the reader to infer —
-// redundant, but redundancy is exactly what disambiguates a small model.
-function relationshipSentence(rel) {
-    switch (rel.type) {
-        case 'parent_child':
-            return `${rel.parent} is ${rel.child}'s parent. ${rel.child} is ${rel.parent}'s child.`;
-        case 'spouse':
-            return `${rel.a} is married to ${rel.b}.`;
-        case 'sibling':
-            return `${rel.a} and ${rel.b} are siblings.`;
-        case 'other':
-        default:
-            // No hardcoded "is" here — the label is a full connecting
-            // phrase (own verb included), not a modifier expecting one
-            // prepended. A fixed "is <label>" produced ungrammatical or
-            // unintentionally funny results whenever the extracted/typed
-            // label already carried its own verb, e.g. label "competition
-            // over" -> "Svenna is competition over Daniel" instead of the
-            // intended "Svenna is in competition over Daniel" or similar.
-            return `${rel.a} ${rel.label || 'is connected to'} ${rel.b}.`;
-    }
-}
-
-// Fields stored/displayed as "<number><unit>" — the number is validated and
-// the unit is always appended by the extension itself, never typed by hand.
-const UNIT_FIELDS = { height: 'cm', weight: 'kg' };
-
-// Extracts the leading non-negative number from a value, or null if none.
-function extractNumber(rawValue) {
-    const str = String(rawValue ?? '').trim();
-    if (!str) return null;
-    const match = str.match(/\d+(\.\d+)?/);
-    return match ? match[0] : null;
-}
-
-// Full normalized form for storage/injection, e.g. "175" + "cm" -> "175cm".
-function normalizeMeasurement(rawValue, unit) {
-    const num = extractNumber(rawValue);
-    return num ? `${num}${unit}` : null;
-}
-
-const defaultSettings = {
+const DEFAULT_SETTINGS = {
     enabled: true,
-    autoExtract: true,
-    autoLockIdentityFields: true, // see AUTO_LOCK_FIELDS below and README "Auto-lock"
-    extractEveryN: 30,       // messages since last extraction before auto-firing
-    extractionWindow: 40,    // how many recent messages get sent to the extractor
-    injectionDepth: 1,       // depth 0-2 stays closest to the strongest-attention zone (see README)
-    criticalFactsDepth: 0,   // deliberately even closer than injectionDepth — see README "Critical constraints"
-    injectionRole: extension_prompt_roles.SYSTEM,
-    floatingPanelOpen: false,
-    floatingPanelPos: null,  // { top, left } in px, persisted across sessions
-    koboldBaseUrl: '',       // e.g. http://127.0.0.1:5001 — leave blank to skip grammar mode
-    koboldMaxContext: 8192,
-    koboldMaxLength: 512,
-    fallbackResponseLength: 1024, // independent of ST's main "Response (tokens)" setting
+    rollsEnabled: true,     // dice system: pre-flight judge, JS rolls, binding outcomes (off = fully hidden and unused)
+    injectionDepth: 1,
+    snapshotLimit: 60,
+    perMessageUi: true,
+    panelOpen: false,
+    floatingPanelPos: { top: 80, left: null, width: 380, height: 560 },
+    // extractor
+    profileId: '',          // '' = current connection (generateRaw); otherwise a Connection Manager profile id
+    temperature: 0.2,
+    maxTokens: 1600,
+    retries: 1,             // extra attempts after the first
+    contextMessages: 1,     // earlier AI replies sent to the extractor as context
+    timeoutSec: 150,
+    useSchema: false,       // ask the API for strict JSON-schema output (current connection only)
+    stripStray: true,       // remove state blocks the main model wrote anyway
+    waitBeforeSend: true,   // hold the next generation until the pending extraction commits
+    ui: { events: true, msgBlock: 'always' }, // panel display preferences (global): the "This turn" dropdown, the block under each reply
+    levelDefaults: { pace: 1, activityCap: 0.05, partyShare: 0.6, numbersInProse: false, combatMult: 1, gapPower: 1.2, gapMax: 10 }, // RPG levels: defaults for chats that have no settings of their own
 };
 
-// A GBNF grammar that structurally forces the output to be exactly
-// {"updates": {"<name>": {<any valid JSON object>}, ...}}. The outer shape
-// is locked; per-character field objects stay generically JSON-valid (any
-// keys/values) so we don't have to hand-encode every field name into the
-// grammar and risk it going stale as fields change.
-const JSON_SHAPE_GRAMMAR = `
-root    ::= "{" ws "\\"updates\\"" ws ":" ws updates (ws "," ws "\\"relationships\\"" ws ":" ws relationships)? ws "}" ws
-updates ::= "{" ws (pair ("," ws pair)*)? "}" ws
-pair    ::= string ":" ws fields
-fields  ::= "{" ws (fpair ("," ws fpair)*)? "}" ws
-fpair   ::= string ":" ws value
+export const MODULES = ['bonds', 'inventory', 'notebook', 'agendas', 'thoughts', 'dnd', 'physics', 'factions', 'quests', 'levels'];
+/** Modules that start OFF. Every other module starts ON (a missing key means on), so an opt-in module must be tested with === true. */
+const OPT_IN = ['levels'];
+const isOn = (modules, m) => (OPT_IN.includes(m) ? modules?.[m] === true : modules?.[m] !== false);
+const PANEL_MODULES = MODULES.filter((m) => m !== 'dnd'); // 'dnd' is the global "Dice system" extension setting
 
-relationships ::=
-  "[" ws (
-            fields
-    ("," ws fields)*
-  )? "]" ws
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
 
-value  ::= object | array | string | number | ("true" | "false" | "null") ws
+const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
+const nk = (s) => norm(s).replace(/\s+/g, '_');
+const sign = (n) => (n > 0 ? `+${n}` : `${n}`);
+const jclone = (o) => JSON.parse(JSON.stringify(o));
+const str = (v) => (v == null ? '' : String(v)).replace(/\s+/g, ' ').trim();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const isObj = (e) => !!e && typeof e === 'object' && !Array.isArray(e);
+const asArr = (v) => (Array.isArray(v) ? v : v == null || v === '' ? [] : [v]);
 
-object ::=
-  "{" ws (
-            string ":" ws value
-    ("," ws string ":" ws value)*
-  )? "}" ws
-
-array  ::=
-  "[" ws (
-            value
-    ("," ws value)*
-  )? "]" ws
-
-string ::=
-  "\\"" (
-    [^"\\\\\\x7F\\x00-\\x1F] |
-    "\\\\" (["\\\\bfnrt] | "u" [0-9a-fA-F]{4})
-  )* "\\"" ws
-
-number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
-
-ws ::= | " " | "\\n" [ \\t]{0,20}
-`.trim();
-
-// ---------------------------------------------------------------------------
-// Settings (global, per-install)
-// ---------------------------------------------------------------------------
-
-function getSettings() {
-    if (!extension_settings[MODULE_NAME]) {
-        extension_settings[MODULE_NAME] = structuredClone(defaultSettings);
-    }
-    for (const key of Object.keys(defaultSettings)) {
-        if (extension_settings[MODULE_NAME][key] === undefined) {
-            extension_settings[MODULE_NAME][key] = defaultSettings[key];
-        }
-    }
-    return extension_settings[MODULE_NAME];
+function withTimeout(promise, ms, label) {
+    let t;
+    const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label || 'operation'} timed out after ${Math.round(ms / 1000)}s`)), ms); });
+    return Promise.race([promise, timer]).finally(() => clearTimeout(t));
 }
 
-// ---------------------------------------------------------------------------
-// Registry (per-chat, lives in chat_metadata -> saved to disk with the chat)
-// ---------------------------------------------------------------------------
+function hashStr(str_) {
+    let h = 5381;
+    const s = String(str_ ?? '');
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36) + ':' + s.length;
+}
 
-function emptyRegistry() {
+/** Unbiased d20 from the platform CSPRNG. This is the only source of dice in the plugin. */
+export function rollD20() {
+    if (typeof globalThis.crypto?.getRandomValues !== 'function') throw new Error('no secure random source (crypto.getRandomValues) in this browser');
+    const a = new Uint32Array(1);
+    do { crypto.getRandomValues(a); } while (a[0] >= 4294967280); // 20 * 214748364
+    return (a[0] % 20) + 1;
+}
+
+export function getSettings() {
+    // ONE stable object: settings handlers keep a reference to it (const cfg = getSettings()), so it must never be replaced.
+    let cur = extension_settings[MODULE_NAME];
+    if (!cur || typeof cur !== 'object') cur = extension_settings[MODULE_NAME] = {};
+    for (const [k, d] of Object.entries(DEFAULT_SETTINGS)) {
+        if (cur[k] === undefined) cur[k] = d !== null && typeof d === 'object' ? JSON.parse(JSON.stringify(d)) : d; // nested defaults are copied, never shared
+    }
+    return cur;
+}
+
+/** The dice system is a global extension setting; it overrides the per-chat 'dnd' module flag everywhere. */
+const diceOn = () => !!getSettings().rollsEnabled;
+const modulesOf = (s) => ({ ...s.settings.modules, dnd: diceOn() });
+
+const getChatKey = () => { try { return String(getContext().chatId ?? ''); } catch { return ''; } };
+
+/* ------------------------------------------------------------------ */
+/* State model                                                         */
+/* ------------------------------------------------------------------ */
+
+/** Stores that live BESIDE the state and survive rollback: per-message snapshots, cached extractions, pre-rolled checks, rolls the user removed,
+ * and the user's level edits / fixed NPC levels (kept here because settings are restored from snapshots on rollback). */
+export const STORES = ['snapshots', 'cache', 'preflight', 'dismissed', 'levelEdits', 'levelCodex'];
+const keepStores = (st, ...drop) => Object.fromEntries(STORES.filter((k) => !drop.includes(k)).map((k) => [k, st[k]]));
+
+export function emptyState(prevSettings) {
+    const modules = {};
+    for (const m of MODULES) modules[m] = !OPT_IN.includes(m);
     return {
-        entities: {},          // name -> { fields: {}, locks: {}, included: true }
-        lastExtractedIndex: 0, // index into context.chat up to which we've extracted
-        pendingConflicts: [],  // proposed changes to locked fields awaiting confirmation
-        worldNotes: { text: '', locked: false }, // freeform, manual-only, never touched by extraction
-        relationships: [],               // shared graph of inter-character relationship edges
-        pendingRelationshipConflicts: [], // proposed changes to locked edges awaiting confirmation
+        version: STATE_VERSION,
+        turn: 0,
+        lastProcessedMesId: null,
+        location: '',
+        bonds: {},
+        inventory: { items: [], titles: [], skills: [], status: [] },
+        gmNotebook: [],
+        agendas: {},
+        npcInfo: {},
+        factions: {},
+        quests: [],
+        levels: emptyLevels(),
+        thoughts: [],
+        dndLog: [],
+        physics: { env: '', physics: '', updatedTurn: 0, loc: '' },
+        npcLocations: {},
+        lastCommit: null,
+        touched: {},     // section id -> turn it last changed
+        proposalsRejected: 0,
+        snapshots: {},   // mesId -> { h: textHash, s: post-state }
+        cache: {},       // textHash -> { m: validated-input markers }  (so replays never re-call the LLM)
+        preflight: {},   // user-message key -> pre-rolled checks { status, checks[] } (frozen: survives swipes / replays)
+        dismissed: {},   // roll id -> 1: rolls the user removed; rebuilds and swipes never log them again
+        levelEdits: {},  // id -> { id, atTurn, target, level, xpPct }: the user's level edits (replayed after rollbacks / rebuilds)
+        levelCodex: {},  // name key -> { name, lo, hi }: NPC / foe levels fixed by the user
+        settings: prevSettings ? jclone(prevSettings) : { modules },
     };
 }
 
-function getRegistry() {
-    const context = getContext();
-    const metadata = context.chatMetadata || {};
-    const existing = metadata[MODULE_NAME];
-    if (!existing) {
-        return emptyRegistry();
+/** State without the side stores (deep clone). */
+function core(state) {
+    const rest = { ...state };
+    for (const k of STORES) delete rest[k];
+    return jclone(rest);
+}
+
+const withStore = (base, st) => ({ ...base, ...keepStores(st) });
+
+export function fillDefaults(st) {
+    const def = emptyState();
+    for (const k of Object.keys(def)) if (st[k] === undefined) st[k] = def[k];
+    if (!st.settings || !st.settings.modules) st.settings = def.settings;
+    for (const m of MODULES) if (st.settings.modules[m] === undefined) st.settings.modules[m] = !OPT_IN.includes(m);
+    fillLevels(st);
+    return st;
+}
+
+export function getState() {
+    const ctx = getContext();
+    if (!ctx.chatMetadata) return emptyState();
+    let st = ctx.chatMetadata[MODULE_NAME];
+    if (!st || typeof st !== 'object' || (st.version !== STATE_VERSION && st.version !== 1)) {
+        st = emptyState();
+        ctx.chatMetadata[MODULE_NAME] = st;
+    } else {
+        st.version = STATE_VERSION; // v1 -> v2 is purely additive; fillDefaults adds the new keys
+        fillDefaults(st);
     }
+    return st;
+}
+
+export function putState(st) {
+    const ctx = getContext();
+    ctx.chatMetadata[MODULE_NAME] = st;
+    ctx.saveMetadataDebounced?.();
+}
+
+/* ------------------------------------------------------------------ */
+/* Derived values (never model-sourced)                                */
+/* ------------------------------------------------------------------ */
+
+export function tierWord(b) {
+    if (b <= -3) return 'hostile';
+    if (b <= 2) return 'neutral';
+    if (b <= 7) return 'warm';
+    if (b <= 15) return 'trusting';
+    return 'devoted';
+}
+
+/** Bond -> shift of the target number when the player acts ON that NPC (negative = easier). Single source for the maths AND the legend. */
+export const BOND_DC = { high: [[15, -4], [8, -2], [4, -1]], low: [[-5, 4], [-3, 2]] };
+export function dcModForBond(b) {
+    for (const [min, m] of BOND_DC.high) if (b >= min) return m;
+    for (const [max, m] of BOND_DC.low) if (b <= max) return m;
+    return 0;
+}
+
+/** Physical-affection gate from the Relationships RPG prompt. */
+export function gateFor(b) {
+    if (b >= 12) return 'full intimacy allowed';
+    if (b >= 8) return 'romantic kissing allowed';
+    if (b >= 5) return 'hand-holding / sustained touch allowed';
+    if (b >= 2) return 'friendly hug / brief shoulder touch only';
+    return 'no affectionate touch';
+}
+
+/** The titles / skills / statuses that apply to a task area, with where each comes from (kind: title | skill | status). */
+export function modBreakdown(s, domain) {
+    const d = norm(domain) || 'any';
+    const out = [];
+    for (const [kind, list] of [['title', s.inventory.titles], ['skill', s.inventory.skills], ['status', s.inventory.status]]) {
+        for (const e of list) {
+            const ed = norm(e.domain) || 'any';
+            if ((ed === 'any' || ed === d) && e.mod) out.push({ name: e.name, kind, mod: e.mod });
+        }
+    }
+    return out;
+}
+/** Buffs add up to at most +2, debuffs to at most -2. */
+export const appliedMods = (src) => clamp(src.filter((e) => e.mod > 0).reduce((a, e) => a + e.mod, 0), 0, 2) + clamp(src.filter((e) => e.mod < 0).reduce((a, e) => a + e.mod, 0), -2, 0);
+export const modsFor = (s, domain) => appliedMods(modBreakdown(s, domain));
+
+function modSummary(s) {
+    const doms = new Set();
+    for (const e of [...s.inventory.titles, ...s.inventory.skills, ...s.inventory.status]) if (e.mod) doms.add(norm(e.domain) || 'any');
+    return [...doms].map((d) => ({ d, m: modsFor(s, d) })).filter((x) => x.m !== 0);
+}
+
+export function tierFor(roll, delta) {
+    if (roll === 20 || delta >= 8) return 'Critical Success';
+    if (roll === 1 || delta <= -8) return 'Critical Failure';
+    if (delta >= 0) return 'Success';
+    if (delta >= -3) return 'Near Miss';
+    return 'Failure';
+}
+
+/** Did the check succeed? (Success / Critical Success). Narration is compared with the dice by side, not by tier. */
+export const isWin = (tier) => /success/i.test(String(tier));
+
+/** Dice math: roll + the player's mods vs. the DC. A player's DC is shifted by the target NPC's bond; NPC checks get neither. */
+export function resolveRoll(s, { roll, dc, domain, target, player, who, actorRank, targetRank }) {
+    const tb = player && target ? s.bonds[nk(target)] : null;
+    const dcMod = tb ? dcModForBond(tb.bond) : 0;
+    const mods = player ? modsFor(s, domain) : 0;
+    // combat checks also weigh the LEVELS of both sides (and the allies / foes around them) when the level system is on
+    const dom = normDomain(domain);
+    const lvlDom = dom === 'combat' || ((dom === 'stealth' || dom === 'physical') && levelCfg(s).levelDomains === 'wide');
+    const lvl = lvlDom ? combatMatchup(s, { kind: player ? 'player' : 'npc', who, target, actorRank, targetRank, domain: dom }) : null;
+    const lvlMod = lvl ? lvl.shift : 0;
+    let need = clamp(dc + dcMod + lvlMod, TARGET_MIN, TARGET_MAX); // the number to reach: base difficulty + bond shift + level matchup, kept within the allowed range
+    let delta = roll + mods - need;
+    let tier = tierFor(roll, delta);
+    if (lvl?.auto === 'win') { // a foe far below the actor: the friendly side cannot fail (a natural 20 is still a flourish)
+        need = TARGET_MIN;
+        delta = roll === 20 ? Math.max(8, roll + mods - need) : clamp(roll + mods - need, 0, 7);
+        tier = roll === 20 ? 'Critical Success' : 'Success';
+    } else if (lvl?.auto === 'fail') { // a foe far below its target cannot hurt it (never the other way round)
+        need = TARGET_MAX;
+        delta = clamp(roll + mods - need, -7, -4);
+        tier = 'Failure';
+    }
+    // bond / modSrc / lvl are the SOURCES of dcMod / mods / lvlMod, frozen with the roll so the card can explain every number
+    return { dcMod, lvlMod, lvl, mods, need, delta, tier, bond: tb ? tb.bond : null, modSrc: player ? modBreakdown(s, domain) : [] };
+}
+
+/** Difficulty bands -> one canonical DC each (midpoints of the preset's Easy 1-5 / Mod 5-10 / Hard 10-15 / Impossible 15-20). */
+/** The number you must reach is always kept in this range: 2 or less would be no challenge, above 18 only a natural 20 could win. */
+export const TARGET_MIN = 2;
+export const TARGET_MAX = 18;
+export const DIFFICULTY_DC = { easy: 3, moderate: 8, hard: 13, impossible: 18 };
+const bandOf = (dc) => Object.keys(DIFFICULTY_DC).find((k) => DIFFICULTY_DC[k] === dc) || 'custom';
+
+export function difficultyToDc(raw) {
+    const t = norm(raw);
+    if (/^\d+$/.test(t)) return clamp(parseInt(t, 10), TARGET_MIN, TARGET_MAX);
+    if (/^imp/.test(t)) return DIFFICULTY_DC.impossible;
+    if (/^(hard|diff)/.test(t)) return DIFFICULTY_DC.hard;
+    if (/^(mod|med|normal|avg|average)/.test(t)) return DIFFICULTY_DC.moderate;
+    if (/^(easy|simple)/.test(t)) return DIFFICULTY_DC.easy; // 'trivial' is deliberately NaN: no check
+    return NaN;
+}
+
+const DOMAINS = ['social', 'combat', 'stealth', 'knowledge', 'survival', 'craft', 'magic', 'physical', 'any'];
+const DOMAIN_SYNONYMS = [
+    [/pers|charm|decep|intimid|coerc|flirt|seduc|speech|diplom|bargain|social/, 'social'],
+    [/fight|melee|weapon|shoot|archery|combat|attack|brawl/, 'combat'],
+    [/sneak|stealth|thief|steal|hide|lockpick|pick lock/, 'stealth'],
+    [/lore|invest|science|knowledge|history|medic|research|analy/, 'knowledge'],
+    [/surviv|track|forag|hunt|endur/, 'survival'],
+    [/craft|repair|build|forge|cook|engineer/, 'craft'],
+    [/magic|arcane|spell|ritual|occult/, 'magic'],
+    [/athlet|strength|climb|jump|swim|run|physical|acrobat|dodge/, 'physical'],
+];
+export function normDomain(raw) {
+    const t = norm(raw);
+    if (!t) return 'any';
+    if (DOMAINS.includes(t)) return t;
+    for (const [re, d] of DOMAIN_SYNONYMS) if (re.test(t)) return d;
+    return 'any';
+}
+
+/* ------------------------------------------------------------------ */
+/* RPG levels (opt-in module "levels")                                  */
+/* ------------------------------------------------------------------ */
+/*
+ * The model never sees or sets a level or an XP value. The extractor only reports classified facts
+ * (who was fought, how strong it looked, how it ended, what work was done); every number is computed here.
+ * Level and XP only ever go UP through game mechanics. The only way down is an explicit user edit
+ * (the `levelEdits` side store), which is applied before the turn's invariant snapshot is taken.
+ */
+export const LEVEL_MIN = 1;
+export const LEVEL_MAX = 999;
+
+export const RANKS = [
+    { id: 'weak', name: 'Weak', lo: 1, hi: 10 },
+    { id: 'trained', name: 'Trained', lo: 11, hi: 30 },
+    { id: 'veteran', name: 'Veteran', lo: 31, hi: 55 },
+    { id: 'elite', name: 'Elite', lo: 56, hi: 100 },
+    { id: 'epic', name: 'Epic', lo: 101, hi: 200 },
+    { id: 'heroic', name: 'Heroic', lo: 201, hi: 400 },
+    { id: 'legendary', name: 'Legendary', lo: 401, hi: 700 },
+    { id: 'mythic', name: 'Mythic', lo: 701, hi: 999 },
+];
+export const RANK_IDS = RANKS.map((r) => r.id);
+export const ROLE_IDS = ['minion', 'standard', 'elite', 'boss'];
+export const OUTCOME_IDS = ['defeated', 'escaped', 'ongoing', 'lost'];
+export const PLAYER_ROLE_IDS = ['main', 'assist', 'bystander'];
+export const ACTIVITY_KINDS = ['craft', 'trade', 'study', 'training', 'labor'];
+
+const PART_MULT = { main: 1, assist: 0.5, bystander: 0 };
+const OUTCOME_MULT = { defeated: 1, escaped: 0.15, ongoing: 0, lost: 0 };
+const KILL_DECAY = [1, 1, 0.75, 0.5, 0.25, 0]; // n-th kill of the same unnamed kind inside the window
+const KILL_WINDOW = 20;                        // turns
+const MAX_KILLS_PER_TURN = 6;
+const MAX_ACTIVITIES_PER_TURN = 2;
+const ACTIVITY_UNIT = 0.005;                   // one qualifying activity = 0.5% of the level's XP
+const MAX_FOES = 60;
+export const PARTY_MAX = 6;
+/** Story-confirmed growth of named foes: the share of their level one event adds (at least +1), the quiet time between events, the lifetime ceiling. */
+const GROWTH_STEP = { training: 0.04, battle: 0.06, power_up: 0.15 };
+export const GROWTH_REASONS = Object.keys(GROWTH_STEP);
+const GROWTH_COOLDOWN = 15;  // turns between two growth events of one foe
+const GROWTH_MAX_RATIO = 2;  // a foe can at most double from the level it was first met at
+export const AUTO_GAP = 0.5;                   // a foe below 50% of the actor's level is trivial: the friendly side wins automatically
+const SUPPORT_MAX = 3;                         // each helpful ally eases a combat check by 1, up to this
+const OUTNUMBER_MAX = 3;                       // each foe beyond your side's size hardens it by 1, up to this
+const FOE_EASE_MAX = 3;                        // a foe never gets more than this much ease from a level gap (no auto-wins for foes)
+/**
+ * Combat XP knobs (all user-pickable, per chat or as global defaults):
+ *  combatMult   multiplies COMBAT XP only (pace multiplies all XP)
+ *  gapPower     how steeply the payout grows with the level ratio when the foe is STRONGER than you (0 = flat, 1.2 = normal)
+ *  gapMax       the most the stronger-foe bonus can multiply a fight by
+ *  encounterCap the most of one level a single fight can pay (the "no skipping levels" ceiling); a turn pays at most this + 10%
+ *  minionMult / eliteMult / bossMult   how much more (or less) a minion, elite or boss pays than a standard foe
+ * Foes WEAKER than you always pay less and trivial ones pay nothing, whatever these are: otherwise farming weak foes would be the best XP.
+ */
+export const LEVEL_DEFAULTS = {
+    pace: 1, activityCap: 0.05, partyShare: 0.6, numbersInProse: false, levelDomains: 'combat',
+    combatMult: 1, gapPower: 1.2, gapMax: 10, encounterCap: 0.75, minionMult: 0.25, eliteMult: 2.5, bossMult: 5,
+};
+
+/** Named bundles of the combat XP knobs (the settings dialog applies one at a time). */
+export const LEVEL_PRESETS = {
+    combat: { label: 'Combat-focused (default)', activityCap: 0.05, combatMult: 1, gapPower: 1.2, gapMax: 10, encounterCap: 0.75, minionMult: 0.25, eliteMult: 2.5, bossMult: 5 },
+    balanced: { label: 'Balanced (more from work)', activityCap: 0.15, combatMult: 1, gapPower: 1.2, gapMax: 10, encounterCap: 0.75, minionMult: 0.25, eliteMult: 2.5, bossMult: 5 },
+    bold: { label: 'Bold (big risks pay big)', activityCap: 0.05, combatMult: 1.5, gapPower: 1.6, gapMax: 20, encounterCap: 1, minionMult: 0.25, eliteMult: 4, bossMult: 8 },
+    slow: { label: 'Slow burn', activityCap: 0.05, combatMult: 0.5, gapPower: 0.8, gapMax: 5, encounterCap: 0.5, minionMult: 0.1, eliteMult: 2, bossMult: 3 },
+};
+
+/**
+ * Level settings with sane bounds. Precedence: built-in defaults < the global defaults (extension settings drawer) < this chat's own settings.
+ * pace = XP multiplier, activityCap = most of one level work XP may supply, partyShare = share of a fight's XP an ally earns,
+ * numbersInProse = "LitRPG mode" (the narrator may mention levels and XP).
+ */
+export function levelCfg(s) {
+    let g = {};
+    try { g = getSettings().levelDefaults || {}; } catch { g = {}; }
+    const raw = { ...g, ...(s?.settings?.levels || {}) };
+    const num = (v, lo, hi, def) => { const n = Number(v); return Number.isFinite(n) ? clamp(n, lo, hi) : def; };
+    const encounterCap = num(raw.encounterCap, 0.1, 1, LEVEL_DEFAULTS.encounterCap);
     return {
-        entities: existing.entities ?? {},
-        lastExtractedIndex: existing.lastExtractedIndex ?? 0,
-        pendingConflicts: existing.pendingConflicts ?? [],
-        worldNotes: existing.worldNotes ?? { text: '', locked: false },
-        relationships: existing.relationships ?? [],
-        pendingRelationshipConflicts: existing.pendingRelationshipConflicts ?? [],
+        pace: Number(raw.pace) > 0 ? num(raw.pace, 0.25, 8, LEVEL_DEFAULTS.pace) : LEVEL_DEFAULTS.pace,
+        activityCap: num(raw.activityCap, 0, 0.2, LEVEL_DEFAULTS.activityCap),
+        partyShare: num(raw.partyShare, 0, 1, LEVEL_DEFAULTS.partyShare),
+        numbersInProse: raw.numbersInProse === true,
+        levelDomains: raw.levelDomains === 'wide' ? 'wide' : 'combat', // 'wide': the level gap also shifts stealth and physical checks
+        combatMult: num(raw.combatMult, 0.1, 10, LEVEL_DEFAULTS.combatMult),
+        gapPower: num(raw.gapPower, 0, 3, LEVEL_DEFAULTS.gapPower),
+        gapMax: num(raw.gapMax, 1, 50, LEVEL_DEFAULTS.gapMax),
+        encounterCap,
+        turnCap: Math.min(1, encounterCap + 0.1), // a whole turn may pay a little more than one fight, never more than a level
+        roleMult: { minion: num(raw.minionMult, 0, 1, LEVEL_DEFAULTS.minionMult), standard: 1, elite: num(raw.eliteMult, 1, 10, LEVEL_DEFAULTS.eliteMult), boss: num(raw.bossMult, 1, 25, LEVEL_DEFAULTS.bossMult) },
     };
 }
 
-function saveRegistry(registry) {
-    const context = getContext();
-    // updateChatMetadata reassigns the module-level chat_metadata object, so
-    // always write through it rather than mutating a captured reference.
-    context.updateChatMetadata({ [MODULE_NAME]: registry }, false);
-    context.saveMetadataDebounced();
+/* ---------- pure maths ---------- */
+
+/** XP needed to go from level L to L+1. */
+export const needXp = (L) => Math.round(50 * clamp(Number(L) || 1, LEVEL_MIN, LEVEL_MAX) ** 1.6);
+/** Equal-level standard fights needed per level. */
+export const fightsPerLevel = (L) => 1.5 + 0.6 * Math.sqrt(clamp(Number(L) || 1, LEVEL_MIN, LEVEL_MAX));
+/** XP of one equal-level standard fight. */
+export const baseXp = (L) => needXp(L) / fightsPerLevel(L);
+/** Total XP accumulated on reaching level L (from level 1). */
+export function cumXp(L) { let t = 0; for (let i = 1; i < L; i++) t += needXp(i); return t; }
+
+/* ---------- skill ranks ---------- */
+/*
+ * A skill is trained by USE, and only by verified use: the dice log. A skill gains practice from a successful, used roll of the PLAYER in the skill's
+ * own domain, when the task was hard enough for the skill's rank (so easy tasks stop training a skilled hero), and never from an automatic
+ * win (a trivial foe). Rank 1..10; the dice modifier stays inside the existing +2 cap and a rank never lowers it.
+ */
+export const SKILL_RANK_MAX = 10;
+export const SKILL_RANK_NAMES = ['Novice', 'Novice', 'Apprentice', 'Apprentice', 'Adept', 'Adept', 'Expert', 'Expert', 'Master', 'Master'];
+export const skillRankName = (rank) => SKILL_RANK_NAMES[clamp(rank, 1, SKILL_RANK_MAX) - 1];
+/** Dice modifier a skill gives at a rank: ranks 1-5 give +1, ranks 6-10 give +2 (the plugin's existing cap for buffs). */
+export const skillMod = (rank) => (rank >= 6 ? 2 : 1);
+/** The rank a newly granted skill starts at: a story-granted +2 skill starts as an Expert-level one (rank 6), anything else at 1. */
+export const initialSkillRank = (mod) => (Number(mod) >= 2 ? 6 : 1);
+/** A skill's rank (skills made before the level system, or added by hand, get theirs from their modifier). */
+export const skillRankOf = (e) => clamp(parseInt(e?.rank, 10) || initialSkillRank(e?.mod), 1, SKILL_RANK_MAX);
+/** Practice points needed to go from `rank` to the next rank. */
+export const skillNeed = (rank) => 4 * rank;
+/** The hardest task difficulty that is still too easy to teach a skill of this rank: it must be at least 3 + rank (moderate = 8 trains up to rank 5, hard = 13 up to rank 10). */
+export const skillMinDc = (rank) => 3 + rank;
+/** How many skills the story may hand out: 3, plus one per 10 levels (never more than the plugin's list limit of 40). */
+export const skillSlots = (level) => clamp(3 + Math.floor((Number(level) || 1) / 10), 3, 40);
+const SKILL_PRACTICE_PER_TURN = 2;
+
+export const rankOf = (level) => RANKS.find((r) => level <= r.hi) || RANKS[RANKS.length - 1];
+
+/** XP multiplier for a foe of level E fought by a player of level P: 0 for trivial foes, up to x3 for far stronger ones. */
+export function gapFactor(E, P, power = LEVEL_DEFAULTS.gapPower, max = LEVEL_DEFAULTS.gapMax) {
+    const r = (E + 5) / (P + 5);
+    if (r >= 1) return Math.min(r ** power, Math.max(1, max)); // stronger foe: the bigger the gap, the bigger the payout, up to the chosen maximum
+    return r < 0.4 ? 0 : r ** 2.5;                             // weaker foe: always less, and nothing when trivial (no farming)
 }
 
-function ensureEntity(registry, name) {
-    if (!registry.entities[name]) {
-        registry.entities[name] = {
-            fields: {},
-            locks: {},
-            included: true,
-            excludeFromExtraction: false, // manual, permanent-background characters — see buildExtractionPrompt
-            criticalFacts: [], // manual-only hard constraints — never touched by extraction, see README
-        };
-    }
-    if (!registry.entities[name].criticalFacts) {
-        registry.entities[name].criticalFacts = [];
-    }
-    return registry.entities[name];
+/** What one standard kill pays a fighter of level P for foes at several levels, with the given settings (the dialog's live preview). */
+export function payoutCurve(P, cfg) {
+    const need = needXp(P);
+    return [0.5, 1, 1.5, 2, 3, 5, 10].map((k) => {
+        const foeLevel = clamp(Math.round(P * k), LEVEL_MIN, LEVEL_MAX);
+        const gap = gapFactor(foeLevel, P, cfg.gapPower, cfg.gapMax);
+        const raw = baseXp(P) * gap * cfg.combatMult * cfg.pace;
+        const xp = Math.min(raw, cfg.encounterCap * need);
+        return { foeLevel, gap, xp: Math.round(xp), share: xp / need, capped: raw > cfg.encounterCap * need };
+    });
 }
 
-function valuesEqual(a, b) {
-    if (Array.isArray(a) || Array.isArray(b)) {
-        const arrA = (Array.isArray(a) ? a : [a]).map(String).sort();
-        const arrB = (Array.isArray(b) ? b : [b]).map(String).sort();
-        return arrA.length === arrB.length && arrA.every((v, i) => v === arrB[i]);
-    }
-    return a === b;
+/** How the narrator should treat a foe relative to the player (words only, never numbers). */
+export function powerWord(P, E) {
+    const r = (E + 5) / (P + 5);
+    if (r < 0.4) return 'trivial';
+    if (r < 0.8) return 'weaker';
+    if (r <= 1.25) return 'even';
+    if (r <= 2) return 'stronger';
+    if (r < 6) return 'far stronger';
+    return 'overwhelming';
 }
 
-function escapeHtml(str) {
-    return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
+function h32(v) { // FNV-1a, stable across sessions (used to pick a level inside a rank band)
+    let h = 2166136261;
+    const t = String(v ?? '');
+    for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return h >>> 0;
 }
 
-// ---------------------------------------------------------------------------
-// Extraction
-// ---------------------------------------------------------------------------
-
-// Registries at or below this size always get a full dump — filtering adds
-// a small risk (a character mentioned only by nickname could get missed)
-// for no real benefit until the cast is big enough that dump size actually
-// matters. Word-level matching (not full-name substring) is deliberately
-// forgiving: "Tom" mentioned in the transcript still matches a tracked
-// "Old Tom", so a nickname doesn't silently drop someone from context.
-const EXTRACTION_FILTER_THRESHOLD = 8;
-
-function nameAppearsInText(name, textLower) {
-    const words = name.toLowerCase().split(/\s+/).filter(w => w.length > 1);
-    return words.length === 0 ? textLower.includes(name.toLowerCase()) : words.some(w => textLower.includes(w));
+/** Stable level inside a rank band for a given key. */
+export function bandLevel(rankId, key) {
+    const r = RANKS.find((x) => x.id === rankId) || RANKS[1];
+    return r.lo + (h32(key) % (r.hi - r.lo + 1));
 }
 
-function buildExtractionPrompt(chatSlice, registry) {
-    const transcript = chatSlice
-        .filter(m => !m.is_system)
-        .map(m => `${m.name || (m.is_user ? 'User' : 'Assistant')}: ${m.mes}`)
-        .join('\n');
+/** Level shift of a combat check's target number: positive = the defender is stronger = harder for the attacker. */
+export const levelShift = (A, D) => clamp(Math.round(3 * Math.log2((D + 5) / (A + 5))), -6, 6);
 
-    const trackedNames = Object.keys(registry.entities).filter(n => !registry.entities[n].excludeFromExtraction);
-    const shouldFilter = trackedNames.length > EXTRACTION_FILTER_THRESHOLD;
-    const transcriptLower = transcript.toLowerCase();
-    const relevantNames = shouldFilter
-        ? trackedNames.filter(n => nameAppearsInText(n, transcriptLower))
-        : trackedNames;
-    const relevantNameSet = new Set(relevantNames);
+/** Seed for a name's level inside its band: the same for "Goblin", "goblins" and the judge's first-contact estimate. */
+const levelSeed = (name) => nk(itemKey(name));
 
-    const currentRegistry = {};
-    for (const name of relevantNames) {
-        currentRegistry[name] = registry.entities[name].fields;
-    }
+/* ---------- tolerant normalizers for what the extractor reports ---------- */
 
-    const currentRelationships = registry.relationships
-        .filter(rel => {
-            const [p1, p2] = relationshipParticipants(rel);
-            return relevantNameSet.has(p1) || relevantNameSet.has(p2);
-        })
-        .map(rel => ({
-            type: rel.type,
-            ...(rel.type === 'parent_child' ? { parent: rel.parent, child: rel.child } : { a: rel.a, b: rel.b }),
-            ...(rel.type === 'other' ? { label: rel.label } : {}),
-        }));
+/** A rank id, or '' for "unknown" / anything else (the judge uses this for foes that have not been seen yet). */
+export const rankOrEmpty = (raw) => { const t = norm(raw); return RANK_IDS.find((id) => t === id || t.startsWith(id)) || ''; };
 
-    return [
-        'You maintain a structured fact registry about the characters in a roleplay chat.',
-        'Below is the current registry (may be empty) and a recent slice of the chat transcript.',
-        '',
-        'Return ONLY a JSON object, no prose, no code fences, in this exact shape:',
-        '{',
-        '  "updates": {',
-        '    "<character name>": {',
-        `      "name": "...", "sex": "...", "age": "...", "pronouns": "...", "species": "...", "height": "...", "physique": "...",`,
-        `      "relationship_to_user": "...", "weight": "...", "status": "...", "key_facts": ["..."]`,
-        '    }',
-        '  },',
-        '  "relationships": [',
-        '    { "type": "parent_child", "parent": "<name>", "child": "<name>" },',
-        '    { "type": "spouse", "a": "<name>", "b": "<name>" },',
-        '    { "type": "sibling", "a": "<name>", "b": "<name>" },',
-        '    { "type": "other", "a": "<name>", "b": "<name>", "label": "<full connecting phrase with its OWN verb, e.g. \\"is mentor to\\", \\"is rival of\\", \\"works for\\", \\"is in competition with\\">" }',
-        '  ]',
-        '}',
-        '',
-        'Rules for "updates":',
-        '- For each character in this transcript slice, give your best current value for every field you have information for (except "key_facts", which works differently — see below), whether or not the registry already has one. Re-stating an unchanged field is expected, not wasteful.',
-        '- Omit a field entirely if the transcript gives no information about it — never guess.',
-        '- "physique" is general build (e.g. "athletic", "stocky", "slender"), any character.',
-        '- "sex" must be exactly "male" or "female" if determinable, omitted otherwise.',
-        '- "height" and "weight" are plain numbers only, in centimeters and kilograms (e.g. "180", not "180cm" or "5\'11\""). Convert imperial units. Omit if not a determinable number.',
-        '- Only include characters who actually appear in this transcript slice.',
-        '- "relationship_to_user" is ONLY that character\'s relationship to {{user}}. A relationship between two OTHER characters never goes here and never goes in key_facts — it always goes in the separate "relationships" array below.',
-        '- "key_facts" is additive: anything you list gets appended to what\'s already known, nothing is ever erased by this field. So there\'s no need to repeat facts already shown in "Current registry" below — only list NEW facts from this transcript slice that aren\'t covered yet. Omit the field entirely if nothing new came up.',
-        '',
-        'Rules for "relationships" — relationships BETWEEN tracked characters, never involving {{user}}:',
-        '- "type" is exactly one of: "parent_child", "spouse", "sibling", "other".',
-        '- "parent_child" uses "parent"/"child" (not "a"/"b") — the direction matters most here.',
-        '- "spouse" and "sibling" use "a"/"b"; order doesn\'t matter.',
-        '- "other" covers anything else (mentor, rival, employer, friend, enemy...) — "a", "b", plus a "label" that is the FULL connecting phrase, own verb included (e.g. "is mentor to", not just "mentor to") — it is inserted as-is between the two names ("A <label> B"), nothing is prepended for you.',
-        '- Only include a relationship the transcript actually states or clearly implies — never invent a family/social structure.',
-        '- Re-state a relationship from "Current relationships" below if it\'s still true, so it isn\'t forgotten. Only contradict an existing one if the transcript explicitly changed it.',
-        '- Every name here must already be a tracked character in "Current registry" below, or one you\'re introducing in this same "updates" object — never invent a participant.',
-        '',
-        '### Current registry',
-        JSON.stringify(currentRegistry, null, 2),
-        '',
-        '### Current relationships',
-        JSON.stringify(currentRelationships, null, 2),
-        '',
-        '### Recent transcript',
-        transcript,
-    ].join('\n');
+export const normRank = (raw) => { const t = norm(raw); return RANK_IDS.find((id) => t === id || t.startsWith(id)) || 'trained'; };
+export const normRole = (raw) => { const t = norm(raw); return ROLE_IDS.find((id) => t === id || t.startsWith(id)) || 'standard'; };
+export const normPlayerRole = (raw) => { const t = norm(raw); return PLAYER_ROLE_IDS.find((id) => t === id || t.startsWith(id)) || 'assist'; };
+export function normOutcome(raw) {
+    const t = norm(raw);
+    const hit = OUTCOME_IDS.find((id) => t === id || t.startsWith(id));
+    if (hit) return hit;
+    if (/kill|slain|slay|won|victor|subdu|rout/.test(t)) return 'defeated';
+    if (/flee|fled|retreat|escap/.test(t)) return 'escaped';
+    return 'ongoing'; // unknown = no XP
 }
 
-// Finds the first balanced {...} object in text, correctly skipping braces
-// that appear inside string literals. Returns null if none found or the
-// object is truncated/unbalanced (e.g. response got cut off at max_length) —
-// callers treat that as NO_JSON rather than trying to parse garbage.
-function extractFirstJsonObject(text) {
-    const start = text.indexOf('{');
-    if (start === -1) return null;
+/** The narration must show the foe actually going down (or yielding) near its name before a defeat can pay. */
+const KILL_RE = /\b(kill(?:s|ed|ing)?|slay(?:s|ing)?|slew|slain|defeat(?:s|ed|ing)?|dies|died|dead|fall(?:s|en)?|fell|vanquish\w*|destroy\w*|crush\w*|subdu\w*|knock\w* out|knocked|unconscious|collaps\w*|rout\w*|surrender\w*|slaughter\w*|behead\w*|impal\w*|stab\w*|cut down|struck down|cleav\w*|decapitat\w*|execut\w*|dispatch\w*|finish\w*|lifeless|limp|slump\w*|perish\w*|shatter\w*|pierc\w*|run through|beaten|yield\w*)\b/i;
 
-    let depth = 0;
-    let inString = false;
-    let escapeNext = false;
+function foeNear(text, name, re) {
+    const toks = norm(name).split(' ').filter((w) => w.length >= 3 && !NAME_STOP.has(w));
+    return (toks.length ? toks : [norm(name)]).some((t) => t && nearVerb(text, t, re));
+}
 
-    for (let i = start; i < text.length; i++) {
-        const ch = text[i];
-        if (escapeNext) {
-            escapeNext = false;
-            continue;
-        }
-        if (ch === '\\') {
-            escapeNext = true;
-            continue;
-        }
-        if (ch === '"') {
-            inString = !inString;
-            continue;
-        }
-        if (inString) continue;
-        if (ch === '{') {
-            depth++;
-        } else if (ch === '}') {
-            depth--;
-            if (depth === 0) return text.slice(start, i + 1);
+/* ---------- state shape ---------- */
+
+function emptyLevels() {
+    return {
+        initialized: false, // the "set your starting level" prompt has been shown
+        player: { level: LEVEL_MIN, xp: 0, totalXp: 0, activityXp: 0, ups: [] },
+        foes: {},           // key -> { name, named, rank, level, engineLevel, manual, unseen, firstTurn, lastTurn, defeated, defeatTurn, escTurn, kills, live, liveTurn }
+        party: {},          // key -> { name, level, engineLevel, rank, xp, totalXp, joinedTurn, lastTurn, ups }  (allies who fight beside the player)
+        alumni: {},         // key -> { name, level, xp, totalXp }: former members, so a returning ally keeps their level
+        kills: {},          // kind key -> [turns] (recent kills, for diminishing returns)
+        log: [],            // last 30 XP / edit events
+        applied: {},        // levelEdits ids already applied to this state
+    };
+}
+
+/** Ensures st.levels exists with the right shape. Repairs missing or wrongly typed containers (hand-edited imports, old snapshots). */
+function fillLevels(st) {
+    const d = emptyLevels();
+    const wrong = (v, ref) => v === undefined || v === null || (Array.isArray(ref) ? !Array.isArray(v) : isObj(ref) ? !isObj(v) : typeof v !== typeof ref);
+    if (!isObj(st.levels)) st.levels = d;
+    for (const k of Object.keys(d)) if (wrong(st.levels[k], d[k])) st.levels[k] = d[k];
+    for (const k of Object.keys(d.player)) if (wrong(st.levels.player[k], d.player[k])) st.levels.player[k] = d.player[k];
+    const p = st.levels.player;
+    p.level = clamp(parseInt(p.level, 10) || LEVEL_MIN, LEVEL_MIN, LEVEL_MAX);
+    return st;
+}
+
+/* ---------- codex: user-fixed levels by NPC name (lo === hi) or by name range ---------- */
+
+/**
+ * The codex key that applies to a name. Exact entries first (the name, then its singular form). For unnamed kinds only, a
+ * PATTERN entry (word: true) also applies to every name containing that word ("goblin" -> "goblin scout", "goblins").
+ */
+export const codexKeyFor = (codex, name, named = false) => {
+    if (!codex) return null;
+    const a = nk(name);
+    if (codex[a] && !codex[a].word) return a;
+    const b = nk(itemKey(name)); // singular form: "goblins" ~ "goblin"
+    if (codex[b] && !codex[b].word) return b;
+    if (!named) {
+        for (const tok of norm(name).split(' ').filter((w) => w.length >= 3 && !NAME_STOP.has(w))) {
+            for (const k of [nk(tok), nk(itemKey(tok))]) if (codex[k]?.word) return k;
         }
     }
-    return null; // unbalanced
+    return null;
+};
+export const codexFor = (codex, name, named = false) => { const k = codexKeyFor(codex, name, named); return k ? codex[k] : null; };
+/** The level a codex entry gives to a name: exact, or a stable level inside its range (a pattern uses each foe's own name as the seed). */
+export function codexLevel(entry, name = '') {
+    const lo = clamp(parseInt(entry.lo, 10) || LEVEL_MIN, LEVEL_MIN, LEVEL_MAX);
+    const hi = clamp(parseInt(entry.hi, 10) || lo, lo, LEVEL_MAX);
+    return lo === hi ? lo : lo + (h32(entry.word ? levelSeed(name || entry.name) : nk(entry.name)) % (hi - lo + 1));
 }
 
-function parseExtractionResult(rawText) {
-    const cleaned = rawText.replace(/```json|```/g, '').trim();
-    const candidate = extractFirstJsonObject(cleaned);
-    if (!candidate) {
-        const err = new Error('No balanced JSON object found in extraction response');
-        err.code = 'NO_JSON';
-        throw err;
+const foeKey = (name, named) => (named ? nk(name) : nk(itemKey(name)));
+
+/** Makes every foe record agree with the codex (codex always wins; removing an entry restores the engine level). */
+export function syncCodex(s, codex) {
+    fillLevels(s);
+    const foes = s.levels.foes;
+    const cx = codex || {};
+    for (const [key, f] of Object.entries(foes)) {
+        const c = codexFor(cx, f.name, f.named);
+        if (c) { f.level = codexLevel(c, f.name); f.manual = true; }
+        else if (f.manual) {
+            if (f.unseen || f.engineLevel == null) { delete foes[key]; continue; }
+            f.manual = false;
+            f.level = f.engineLevel;
+        }
+        f.rank = rankOf(f.level).id;
     }
-    // Let JSON.parse's SyntaxError propagate as-is — the caller distinguishes
-    // "no JSON at all" (err.code === 'NO_JSON') from "JSON-shaped but broken".
-    return JSON.parse(candidate);
+    for (const c of Object.values(cx)) { // placeholder so an NPC can be given a level BEFORE they appear
+        if (!c?.name || c.word) continue; // a pattern is a rule, not a person: no placeholder
+        if (Object.values(foes).some((f) => codexFor(cx, f.name, f.named) === c)) continue;
+        if (s.levels.party[nk(c.name)]) continue; // already an ally: the codex only sets a joining level
+        const level = codexLevel(c);
+        foes[nk(c.name)] = { name: str(c.name).slice(0, 60), named: true, rank: rankOf(level).id, level, engineLevel: null, manual: true, unseen: true, firstTurn: null, lastTurn: null, defeated: false, defeatTurn: null, escTurn: null, kills: 0, live: 0, liveTurn: null };
+    }
 }
 
-function mergeKeyFacts(entity, proposedFacts) {
-    if (proposedFacts === undefined || proposedFacts === null) return false;
-    const proposedList = (Array.isArray(proposedFacts) ? proposedFacts : [proposedFacts])
-        .map(f => String(f).trim())
-        .filter(Boolean);
-    if (proposedList.length === 0) return false;
-
-    if (!Array.isArray(entity.fields.key_facts)) entity.fields.key_facts = [];
-    const existingLower = new Set(entity.fields.key_facts.map(f => f.toLowerCase()));
-
-    let added = false;
-    for (const fact of proposedList) {
-        if (existingLower.has(fact.toLowerCase())) continue; // already known — append-only, never replaces
-        entity.fields.key_facts.push(fact);
-        existingLower.add(fact.toLowerCase());
-        added = true;
+function touchFoe(s, name, named, rank, turn, codex) {
+    const foes = s.levels.foes;
+    const key = foeKey(name, named);
+    let f = foes[key];
+    if (!f) {
+        const level = bandLevel(rank, levelSeed(name));
+        f = { name: str(name).slice(0, 60), named, rank, level, engineLevel: level, manual: false, unseen: false, firstTurn: turn, lastTurn: turn, defeated: false, defeatTurn: null, escTurn: null, kills: 0, live: 0, liveTurn: null, baseLevel: level, grown: 0, growTurn: null };
+        foes[key] = f;
+    } else if (f.unseen) { // an NPC the user pre-leveled has now appeared
+        f.unseen = false;
+        f.firstTurn = turn;
+        f.named = named;
+        if (f.engineLevel == null) f.engineLevel = bandLevel(rank, levelSeed(name));
     }
-
-    // Soft cap: drop the oldest rather than let a long campaign grow this
-    // field (and the extraction prompt's context of it) without bound.
-    if (entity.fields.key_facts.length > MAX_KEY_FACTS) {
-        entity.fields.key_facts = entity.fields.key_facts.slice(-MAX_KEY_FACTS);
-    }
-
-    return added;
+    f.lastTurn = turn;
+    const c = codexFor(codex, f.name, f.named);
+    if (c) { f.level = codexLevel(c, f.name); f.manual = true; }
+    f.rank = rankOf(f.level).id;
+    return [key, f];
 }
 
-function mergeExtractionResult(registry, result) {
-    const updates = result.updates || {};
-    let touched = 0;
+function pruneFoes(L) {
+    const keys = Object.keys(L.foes);
+    if (keys.length <= MAX_FOES) return;
+    const drop = keys.filter((k) => !L.foes[k].manual).sort((a, b) => (L.foes[a].lastTurn ?? 0) - (L.foes[b].lastTurn ?? 0)).slice(0, keys.length - MAX_FOES);
+    for (const k of drop) { delete L.foes[k]; delete L.kills[k]; }
+}
 
-    for (const [rawName, data] of Object.entries(updates)) {
-        const name = String(rawName).trim();
-        if (!name) continue;
-        const entity = ensureEntity(registry, name);
-        if (entity.excludeFromExtraction) continue; // safety net — should already be absent from the prompt entirely
-        let entityTouched = mergeKeyFacts(entity, data.key_facts);
+/* ---------- party roster ---------- */
 
-        for (const field of ALL_FIELDS) {
-            if (data[field] === undefined || data[field] === null || data[field] === '') continue;
+/** Allies who are in the fight: everyone in the party who is not marked away (injured, resting, elsewhere). */
+export const activeParty = (s) => Object.entries(s.levels?.party || {}).filter(([, m]) => !m.away);
 
-            let proposed = data[field];
+export const partyKey = (s, name) => {
+    const P = s.levels?.party || {};
+    const a = nk(name);
+    if (P[a]) return a;
+    const b = nk(itemKey(name));
+    return P[b] ? b : null;
+};
 
-            // "sex" is a fixed male/female choice (drives body-detail visibility) —
-            // normalize casing and reject anything that isn't exactly one of the two.
-            if (field === 'sex') {
-                const normalized = String(proposed).trim().toLowerCase();
-                if (normalized !== 'male' && normalized !== 'female') continue;
-                proposed = normalized;
+/** Adds an ally. level/xpPct are given by a user edit; otherwise: returning ally > codex level > known foe > rank band. */
+function partyJoin(s, name, rank, turn, codex, level = null, xpPct = 0) {
+    const L = s.levels;
+    const key = nk(name);
+    if (L.party[key]) { L.party[key].lastTurn = turn; return L.party[key]; }
+    if (Object.keys(L.party).length >= PARTY_MAX) return null;
+    const old = L.alumni[key];
+    const foe = findFoe(s, name);
+    let lvl;
+    if (level != null) lvl = clamp(parseInt(level, 10) || LEVEL_MIN, LEVEL_MIN, LEVEL_MAX);
+    else if (old) lvl = old.level;
+    else { const c = codexFor(codex, name, true); lvl = c ? codexLevel(c, name) : foe ? foe.level : bandLevel(rank || 'trained', levelSeed(name)); }
+    const explicit = level != null;
+    const xp = explicit ? (lvl >= LEVEL_MAX ? 0 : Math.floor((needXp(lvl) * clamp(Number(xpPct) || 0, 0, 99)) / 100)) : (old ? old.xp : 0);
+    L.party[key] = { name: str(name).slice(0, 60), level: lvl, engineLevel: lvl, rank: rankOf(lvl).id, xp, totalXp: explicit || !old ? cumXp(lvl) + xp : old.totalXp, joinedTurn: turn, lastTurn: turn, ups: [], away: false };
+    delete L.alumni[key];
+    for (const [fk, ff] of Object.entries(L.foes)) if (ff === foe) { delete L.foes[fk]; delete L.kills[fk]; } // a recruited foe is no longer a foe
+    return L.party[key];
+}
+
+function partyLeave(s, key) {
+    const L = s.levels;
+    const m = L.party[key];
+    if (!m) return null;
+    L.alumni[key] = { name: m.name, level: m.level, xp: m.xp, totalXp: m.totalXp };
+    delete L.party[key];
+    const ks = Object.keys(L.alumni);
+    if (ks.length > 20) delete L.alumni[ks[0]];
+    return m;
+}
+
+/* ---------- user edits (the only way a level can go down) ---------- */
+
+/**
+ * Applies one levelEdits entry. Idempotent per edit id. Returns the event text.
+ * e: { id, atTurn, target: 'player' | party key, op: 'set' | 'join' | 'leave', name, level, xpPct }
+ */
+export function applyLevelEdit(s, e, turn = s.turn) {
+    fillLevels(s);
+    const L = s.levels;
+    const note = (text) => { L.log.push({ turn, xp: 0, src: 'manual', note: text }); if (L.log.length > 30) L.log.splice(0, L.log.length - 30); return text; };
+    const target = e.target || 'player';
+    L.applied[e.id] = 1;
+    const level = clamp(parseInt(e.level, 10) || LEVEL_MIN, LEVEL_MIN, LEVEL_MAX);
+    const pct = clamp(Number(e.xpPct) || 0, 0, 99);
+    if (target === 'player') {
+        const p = L.player;
+        const from = p.level;
+        p.level = level;
+        p.xp = level >= LEVEL_MAX ? 0 : Math.floor((needXp(level) * pct) / 100);
+        p.activityXp = 0;
+        p.totalXp = cumXp(level) + p.xp;
+        if (from !== level) { p.ups.push({ turn, from, to: level, manual: true }); if (p.ups.length > 20) p.ups.splice(0, p.ups.length - 20); }
+        return note(`level set by you: ${from} → ${level}`);
+    }
+    const key = nk(e.name || target);
+    const op = e.op || 'set';
+    if (op === 'away' || op === 'back') {
+        const m = L.party[key];
+        if (!m) return note(`${e.name || target} is not in the party`);
+        m.away = op === 'away';
+        return note(`${m.name} is ${m.away ? 'away from the fight' : 'back in the fight'} (by you)`);
+    }
+    if (op === 'leave') {
+        const m = partyLeave(s, key);
+        return note(m ? `${m.name} left the party (by you)` : `${e.name || target} is not in the party`);
+    }
+    const cur = L.party[key];
+    if (!cur) {
+        const m = partyJoin(s, e.name || target, rankOf(level).id, turn, {}, level, pct);
+        return note(m ? `${m.name} joined the party at Lv ${level} (by you)` : `the party is full (max ${PARTY_MAX})`);
+    }
+    const from = cur.level;
+    cur.level = level;
+    cur.rank = rankOf(level).id;
+    cur.xp = level >= LEVEL_MAX ? 0 : Math.floor((needXp(level) * pct) / 100);
+    cur.totalXp = cumXp(level) + cur.xp;
+    if (from !== level) { cur.ups.push({ turn, from, to: level, manual: true }); if (cur.ups.length > 20) cur.ups.splice(0, cur.ups.length - 20); }
+    return note(`${cur.name}: level set by you ${from} → ${level}`);
+}
+
+/**
+ * Applies every user edit that is due and not applied yet (atTurn <= upTo), oldest first. Safe to call any number of times.
+ * An edit made after turn T applies at the END of turn T (so it replays exactly where the user made it); edits made before the
+ * first turn (atTurn 0) apply when the first turn starts, or right after a restore when no turn has run yet.
+ */
+export function applyPendingEdits(s, edits, upTo, events = null) {
+    fillLevels(s);
+    const L = s.levels;
+    const due = Object.values(edits || {})
+        .filter((e) => e && !L.applied[e.id] && Number(e.atTurn) <= upTo)
+        .sort((a, b) => (a.atTurn - b.atTurn) || String(a.id).localeCompare(String(b.id)));
+    for (const e of due) {
+        const text = applyLevelEdit(s, e, Number(e.atTurn) || 0); // stamped with the turn the user made it, so live and replayed edits are identical
+        if (events) events.push(text);
+    }
+    return due.length;
+}
+
+/** True when `after` has a lower level or less total XP than `before` for the player, any ally, or any foe present in both. */
+export const levelsRegressed = (before, after) => {
+    if (after.player.level < before.player.level || after.player.totalXp < before.player.totalXp) return true;
+    for (const [k, m] of Object.entries(before.party || {})) {
+        const n = after.party?.[k];
+        if (n && (n.level < m.level || n.totalXp < m.totalXp)) return true;
+    }
+    for (const [k, f] of Object.entries(before.foes || {})) { // foes only ever grow (a level the user fixes is applied before the snapshot is taken)
+        const n = after.foes?.[k];
+        if (n && n.level < f.level) return true;
+    }
+    return false;
+};
+
+/* ---------- combat matchup (used by the dice) ---------- */
+
+/** The foe record for a name: exact key, singular kind, or a shared significant word (most recently seen wins). */
+export function findFoe(s, name) {
+    const foes = s.levels?.foes || {};
+    if (!str(name)) return null;
+    const a = nk(name);
+    const b = nk(itemKey(name));
+    if (foes[a]) return foes[a];
+    if (foes[b]) return foes[b];
+    const toks = norm(name).split(' ').filter((w) => w.length >= 3 && !NAME_STOP.has(w));
+    if (!toks.length) return null;
+    let best = null;
+    for (const f of Object.values(foes)) {
+        const ft = norm(f.name).split(' ');
+        if (toks.some((t) => ft.includes(t) || ft.includes(t.replace(/s$/, ''))) && (!best || (f.lastTurn ?? 0) > (best.lastTurn ?? 0))) best = f;
+    }
+    return best;
+}
+
+const playerSide = (s) => ({ id: 'player', side: 'friend', name: 'you', level: s.levels.player.level, player: true });
+
+/** Who is this? An ally, a known foe, or (first contact) a foe estimated from the judge's rank. Null when the level is unknown. */
+function combatant(s, name, rank) {
+    if (!str(name)) return null;
+    const pk = partyKey(s, name);
+    if (pk) { const m = s.levels.party[pk]; return { id: pk, side: 'friend', name: m.name, level: m.level }; }
+    const f = findFoe(s, name);
+    if (f) return { id: nk(f.name), side: 'foe', name: f.name, level: f.level };
+    const r = rankOrEmpty(rank);
+    if (r) return { id: nk(name), side: 'foe', name: str(name), level: bandLevel(r, levelSeed(name)), est: true };
+    return null;
+}
+
+/** Foes currently fighting (reported "ongoing" in the last few turns and not defeated since). */
+export function engagedFoes(s) {
+    const t = s.turn;
+    return Object.values(s.levels?.foes || {}).filter((f) => !f.unseen && f.live > 0 && t - (f.liveTurn ?? -99) <= 3);
+}
+
+/**
+ * Level matchup of one combat check. Null when the level system is off or a level is unknown.
+ * - friendly actor (you or an ally) vs a foe: foe below AUTO_GAP of the actor's level -> automatic success;
+ *   otherwise the target shifts by the level gap, eased by allies who can help, hardened when outnumbered.
+ * - foe actor vs a friend: a foe far below its target automatically fails; a foe is NEVER given an automatic win,
+ *   and its ease from a level gap is capped at FOE_EASE_MAX.
+ */
+export function combatMatchup(s, o) {
+    const L = s.levels;
+    if (!L || s.settings?.modules?.levels !== true) return null;
+    const me = playerSide(s);
+    let actor; let opp;
+    if (o.kind === 'player') { actor = me; opp = combatant(s, o.target, o.targetRank); }
+    else { actor = combatant(s, o.who, o.actorRank); opp = str(o.target) ? combatant(s, o.target, o.targetRank) : me; }
+    if (!actor || !opp || actor.side === opp.side) return null;
+    const friendActs = actor.side === 'friend';
+    const A = actor.level;
+    const D = opp.level;
+    const base = levelShift(A, D);
+    const out = { auto: null, friendActs, shift: 0, lvlShift: base, support: 0, outnumber: 0, allies: [], actor: { name: actor.name, level: A }, opp: { name: opp.name, level: D, est: !!opp.est } };
+    if (o.domain && o.domain !== 'combat') { // stealth / physical (opt-in): the level gap only, no automatic results, no allies or crowding
+        out.shift = clamp(base, -FOE_EASE_MAX, 4);
+        out.lvlShift = out.shift;
+        out.nonCombat = true;
+        return out;
+    }
+    if (friendActs && D < AUTO_GAP * A) { out.auto = 'win'; return out; }
+    if (!friendActs && A < AUTO_GAP * D) { out.auto = 'fail'; return out; }
+    if (friendActs) {
+        const friends = [me, ...activeParty(s).map(([k, m]) => ({ id: k, name: m.name, level: m.level }))];
+        const allies = friends.filter((f) => f.id !== actor.id && f.level >= AUTO_GAP * D);
+        out.allies = allies.map((f) => f.name);
+        out.support = allies.length ? -Math.min(SUPPORT_MAX, allies.length) : 0;
+        const pressure = Math.max(1, engagedFoes(s).filter((f) => f.level >= AUTO_GAP * A).reduce((n, f) => n + f.live, 0));
+        out.outnumber = clamp(pressure - (1 + allies.length), 0, OUTNUMBER_MAX);
+        out.shift = base + out.support + out.outnumber;
+    } else {
+        out.shift = clamp(base, -FOE_EASE_MAX, 6);
+    }
+    return out;
+}
+
+/** How many NPC checks the judge may report: 2, plus one per ally in the fight (at most 5) when the level system is on. */
+export const npcCheckCap = (s) => (s?.settings?.modules?.levels === true ? clamp(2 + activeParty(s).length, 2, 5) : 2);
+
+/** The dice maths for one judged check: the single place both the first roll and a re-roll build their numbers from. */
+export const rollParts = (s, c, roll) => resolveRoll(s, {
+    roll, dc: c.dc, domain: c.domain, target: c.target, player: c.kind === 'player', who: c.who, actorRank: c.actorRank, targetRank: c.targetRank,
+});
+
+/** One line for the narrator about how a resolved combat check should feel (words only, never numbers). */
+export function lvlNote(c) {
+    const m = c?.lvl;
+    if (!m) return '';
+    const you = (n) => (n === 'you' ? 'the player' : n);
+    if (m.auto === 'win') return ` Effortless: ${you(m.opp.name)} is far weaker than ${you(m.actor.name)}; resolve it decisively, with no real struggle.`;
+    if (m.auto === 'fail') return ` It cannot work: ${you(m.actor.name)} is far weaker than ${you(m.opp.name)}; show it bouncing off harmlessly.`;
+    if (m.friendActs && m.shift >= 3) return ' The opponent outclasses them: even a success should feel hard-won.';
+    if (!m.friendActs && m.shift <= -2) return ' The attacker outclasses its target: a hit hurts, but it never kills outright.';
+    return '';
+}
+
+/** "What would the dice do?" for a hypothetical fight (the panel's simulator). Does not touch real state. */
+export function matchupTable(s, { you = null, foeLevel, foeCount = 1, dc = DIFFICULTY_DC.moderate, party = true }) {
+    const sim = jclone(s);
+    fillLevels(sim);
+    sim.settings.modules.levels = true;
+    const L = sim.levels;
+    if (Number.isInteger(you)) L.player.level = clamp(you, LEVEL_MIN, LEVEL_MAX);
+    if (!party) L.party = {};
+    for (const [k, m] of Object.entries(L.party)) if (m.away) delete L.party[k]; // allies who are away are not in the simulated fight
+    const cfg = levelCfg(sim);
+    const level = clamp(parseInt(foeLevel, 10) || LEVEL_MIN, LEVEL_MIN, LEVEL_MAX);
+    const foeName = 'Test foe';
+    L.foes = { test_foe: { name: foeName, named: false, rank: rankOf(level).id, level, engineLevel: level, manual: false, unseen: false, firstTurn: sim.turn, lastTurn: sim.turn, defeated: false, live: clamp(parseInt(foeCount, 10) || 1, 1, 6), liveTurn: sim.turn, kills: 0 } };
+    const chance = (r) => {
+        if (r.lvl?.auto === 'win') return 1;
+        if (r.lvl?.auto === 'fail') return 0;
+        let n = 0;
+        for (let roll = 1; roll <= 20; roll++) if (roll === 20 || (roll !== 1 && roll + r.mods - r.need >= 0)) n++;
+        return n / 20;
+    };
+    const members = [{ name: 'you', player: true, level: L.player.level }, ...Object.values(L.party).map((m) => ({ name: m.name, level: m.level }))];
+    const rows = members.map((m) => {
+        const mine = resolveRoll(sim, { roll: 10, dc, domain: 'combat', target: foeName, player: !!m.player, who: m.name });
+        const theirs = resolveRoll(sim, { roll: 10, dc, domain: 'combat', target: m.player ? '' : m.name, player: false, who: foeName });
+        const cnt = L.foes.test_foe.live;
+        const units = KILL_DECAY.slice(0, 6).reduce((a, d, i) => a + (i < cnt ? d : 0), 0);
+        const per = baseXp(m.level) * gapFactor(level, m.level, cfg.gapPower, cfg.gapMax) * (m.player ? 1 : cfg.partyShare) * cfg.pace * cfg.combatMult;
+        const capX = cfg.encounterCap * needXp(m.level);
+        const xp = { one: Math.round(Math.min(per, capX)), all: Math.round(Math.min(per * units, capX)), share: Math.min(per * units, capX) / needXp(m.level) };
+        return { name: m.name, level: m.level, xp, mine: { auto: mine.lvl?.auto || null, need: mine.need, chance: chance(mine), lvl: mine.lvl }, foe: { auto: theirs.lvl?.auto || null, need: theirs.need, chance: chance(theirs) } };
+    });
+    return { foeLevel: level, foeCount: L.foes.test_foe.live, rows, odds: sideOdds(sim) };
+}
+
+/** Rough strength of your whole side against the foes now fighting (for the narrator's framing). Null with no live foes. */
+export function sideOdds(s) {
+    const L = s.levels;
+    if (!L) return null;
+    const live = engagedFoes(s);
+    if (!live.length) return null;
+    const pw = (lv) => (lv + 5) ** 3;
+    const ours = pw(L.player.level) + activeParty(s).reduce((a, [, m]) => a + pw(m.level), 0);
+    const theirs = live.reduce((a, f) => a + f.live * pw(f.level), 0);
+    const ratio = ours / theirs;
+    const word = ratio >= 6 ? 'overwhelming advantage' : ratio >= 1.6 ? 'favorable' : ratio >= 0.6 ? 'even' : ratio >= 0.17 ? 'dangerous (outmatched)' : 'hopeless (retreat or a desperate gambit)';
+    return { ratio, word, foes: live.reduce((n, f) => n + f.live, 0) };
+}
+
+/**
+ * Trains the player's skills from this turn's verified dice. Returns the rank-up events. Mutates s.inventory.skills only.
+ * Rules: used rolls of the player (not NPC rolls), tier Success (+1) or Critical Success (+2), the roll's domain equals the skill's domain
+ * (a skill with domain "any" is never trained: it cannot be told what it was used for), the task was hard enough for the rank (dc >= 3 + rank),
+ * not an automatic win from a level gap, at most +2 practice per skill per turn, at most ONE rank-up per skill per turn.
+ */
+export function trainSkills(s, turn) {
+    const events = [];
+    const skills = (s.inventory?.skills || []).filter((sk) => sk && sk.mod > 0 && normDomain(sk.domain) !== 'any');
+    if (!skills.length) return events;
+    const rolls = (s.dndLog || []).filter((e) => e.turn === turn && e.rollSource === 'user' && e.used !== false && !e.lvl?.auto);
+    for (const sk of skills) {
+        const dom = normDomain(sk.domain);
+        const rank = skillRankOf(sk);
+        let pts = 0;
+        for (const e of rolls) {
+            if (normDomain(e.domain) !== dom || !(e.dc >= skillMinDc(rank))) continue;
+            pts += e.tier === 'Critical Success' ? 2 : e.tier === 'Success' ? 1 : 0;
+        }
+        pts = Math.min(pts, SKILL_PRACTICE_PER_TURN);
+        if (pts <= 0 && sk.rank !== undefined && sk.practice !== undefined) continue; // nothing to record
+        sk.rank = rank;
+        sk.practice = (Number(sk.practice) || 0) + pts;
+        if (rank < SKILL_RANK_MAX && sk.practice >= skillNeed(rank)) {
+            sk.practice -= skillNeed(rank);
+            sk.rank = rank + 1;
+            sk.mod = Math.max(sk.mod, skillMod(sk.rank)); // a rank never lowers the modifier
+            events.push(`skill rank up: ${sk.name} ${rank} → ${sk.rank} (${skillRankName(sk.rank)})`);
+        } else if (rank >= SKILL_RANK_MAX) sk.practice = 0;
+    }
+    return events;
+}
+
+/** True when any skill lost rank, practice-derived progress or modifier between two copies of the skill list. */
+export const skillsRegressed = (before, after) => before.some((b) => {
+    const a = after.find((x) => x.name === b.name);
+    return a && (skillRankOf(a) < skillRankOf(b) || a.mod < b.mod);
+});
+
+/* ---------- the engine ---------- */
+
+/**
+ * Runs inside applyTurn (module "levels"). Mutates s.levels only.
+ * markers: ENCOUNTER [foe, count, rank, role, outcome, player_role, named], ACTIVITY [kind, what], PARTY [name, action, rank].
+ * c: { turn, events, rej, notes, seen, narr, isUser, levelEdits, levelCodex }
+ * Order: codex sync -> user edits -> invariant snapshot -> party changes -> encounters -> activities -> settle XP / level-ups -> invariant check.
+ * XP goes to the player and to every ally who appears in the reply; each is levelled on their own curve.
+ */
+export function applyLevels(s, markers, c) {
+    fillLevels(s);
+    const L = s.levels;
+    const cfg = levelCfg(s);
+    const { turn, events, rej } = c;
+    const notes = c.notes || [];
+    const codex = c.levelCodex || {};
+    const narr = c.narr || '';
+    const hay = (c.seen || [narr]).join(' ');
+    const trim = (arr, n) => { if (arr.length > n) arr.splice(0, arr.length - n); };
+    const log = (xp, src, note) => { L.log.push({ turn, xp, src, note: String(note || '').slice(0, 120) }); trim(L.log, 30); };
+
+    syncCodex(s, codex);
+
+    // 1. user edits made before this turn that are still pending (replayed from the side store; each applies once)
+    applyPendingEdits(s, c.levelEdits, turn - 1, events);
+
+    // 2. invariant snapshot (taken AFTER user edits: they may lower a level, the game may not)
+    const safe = jclone(s.levels);
+    const p = L.player;
+    const P = p.level;
+    const need = needXp(P);
+    const canXp = P < LEVEL_MAX;
+    const lostCombat = modulesOf(s).dnd
+        ? s.dndLog.filter((e) => e.turn === turn && e.rollSource === 'user' && e.used !== false && normDomain(e.domain) === 'combat' && !isWin(e.tier)).map((e) => e.tier)
+        : [];
+    const acc = new Map(); // entity (player / ally record) -> XP gained this turn
+    const add = (ent, x) => acc.set(ent, (acc.get(ent) || 0) + x);
+    let kills = 0;
+
+    // 3. allies joining or leaving (the extractor reports it; they must appear in the reply)
+    for (const m of markers) {
+        if (m.key !== 'PARTY') continue;
+        const [rawName, rawAction, rawRank] = m.args;
+        const name = str(rawName);
+        if (!name || c.isUser(name)) continue;
+        const act = /^(join|recruit|enlist)/i.test(str(rawAction)) ? 'joined' : /^(left|leave|quit|depart|dismiss|part)/i.test(str(rawAction)) ? 'left' : '';
+        if (!act) continue;
+        if (!mentioned(hay, name)) { rej('PARTY_NOT_IN_TEXT', `"${name}" never appears in the reply`); continue; }
+        if (act === 'joined') {
+            if (partyKey(s, name)) continue;
+            const mem = partyJoin(s, name, rankOrEmpty(rawRank) || 'trained', turn, codex);
+            if (!mem) { rej('PARTY_FULL', `${name}: the party is full (max ${PARTY_MAX})`); continue; }
+            events.push(`party: ${mem.name} joined (Lv ${mem.level} ${mem.rank})`);
+            log(0, 'party', `${mem.name} joined (Lv ${mem.level})`);
+        } else {
+            const k = partyKey(s, name);
+            const mem = k ? partyLeave(s, k) : null;
+            if (mem) { events.push(`party: ${mem.name} left`); log(0, 'party', `${mem.name} left`); }
+        }
+    }
+    const allies = Object.values(L.party).filter((m) => !m.away && mentioned(narr, m.name)); // allies in the fight who appear in this reply
+
+    // 4. encounters
+    for (const m of markers) {
+        if (m.key !== 'ENCOUNTER') continue;
+        const [rawName, rawCount, rawRank, rawRole, rawOut, rawPart, rawNamed] = m.args;
+        const name = str(rawName);
+        if (!name || c.isUser(name)) continue;
+        if (partyKey(s, name)) { rej('PARTY_MEMBER_AS_FOE', `${name} is in your party`); continue; }
+        if (!mentioned(hay, name)) { rej('FOE_NOT_IN_TEXT', `"${name}" never appears in the reply`); continue; }
+        const named = /^(1|true|yes)$/i.test(str(rawNamed));
+        const outcome = normOutcome(rawOut);
+        const part = normPlayerRole(rawPart);
+        let role = normRole(rawRole);
+        if (!named && (role === 'elite' || role === 'boss')) role = 'standard'; // only named individuals can be elites or bosses
+        const count = named ? 1 : clamp(parseInt(rawCount, 10) || 1, 1, MAX_KILLS_PER_TURN);
+        const [key, f] = touchFoe(s, name, named, normRank(rawRank), turn, codex);
+        if (outcome === 'ongoing' || outcome === 'lost') { f.live = count; f.liveTurn = turn; continue; } // a fight in progress: registered, nothing to pay
+
+        let units = 0; // decayed number of paid kills
+        if (outcome === 'defeated') {
+            if (!mentioned(narr, name)) { rej('FOE_NOT_IN_REPLY', `"${name}" is not in the new reply`); continue; }
+            if (!foeNear(narr, name, KILL_RE)) { rej('KILL_NOT_SHOWN', `"${name}": the reply does not show it going down`); continue; }
+            if (lostCombat.length) { rej('DICE_VETO', `${f.name}: your combat check was a ${lostCombat[0]}`); continue; }
+            if (named && f.defeated) { rej('FOE_ALREADY_DEFEATED', f.name); continue; }
+            for (let i = 0; i < count; i++) {
+                if (kills >= MAX_KILLS_PER_TURN) { rej('KILL_CAP', `${f.name}: max ${MAX_KILLS_PER_TURN} kills count per turn`); break; }
+                const recent = (L.kills[key] || []).filter((t) => turn - t < KILL_WINDOW);
+                const decay = named ? 1 : KILL_DECAY[Math.min(recent.length, KILL_DECAY.length - 1)];
+                recent.push(turn);
+                L.kills[key] = recent;
+                kills++;
+                f.kills = (f.kills || 0) + 1;
+                units += decay;
             }
+            if (named) { f.defeated = true; f.defeatTurn = turn; f.live = 0; } else f.live = Math.max(0, (f.live || 0) - count);
+        } else { // escaped
+            if (f.defeated) continue;
+            if (f.escTurn != null && turn - f.escTurn < KILL_WINDOW) { rej('ESCAPE_REPEAT', `${f.name}: already paid for escaping recently`); continue; }
+            f.escTurn = turn;
+            f.live = 0;
+            units = 1;
+        }
+        f.liveTurn = turn;
 
-            // height/weight must be "<number><unit>" — reject anything with
-            // no extractable number rather than storing free text.
-            if (UNIT_FIELDS[field]) {
-                const normalized = normalizeMeasurement(proposed, UNIT_FIELDS[field]);
-                if (!normalized) continue;
-                proposed = normalized;
+        const mult = cfg.roleMult[role] * OUTCOME_MULT[outcome] * cfg.pace * cfg.combatMult;
+        const label = `${f.name}${count > 1 ? ` ×${count}` : ''}`;
+        const recipients = [];
+        if (canXp && PART_MULT[part] > 0) recipients.push({ ent: p, lvl: P, share: PART_MULT[part], who: '' });
+        for (const a of allies) if (a.level < LEVEL_MAX && cfg.partyShare > 0) recipients.push({ ent: a, lvl: a.level, share: cfg.partyShare, who: a.name });
+        for (const r of recipients) {
+            const gap = gapFactor(f.level, r.lvl, cfg.gapPower, cfg.gapMax);
+            const raw = units * baseXp(r.lvl) * gap * r.share * mult;
+            const x = raw > 0 ? Math.max(1, Math.round(Math.min(raw, cfg.encounterCap * needXp(r.lvl)))) : 0;
+            if (x > 0) {
+                add(r.ent, x);
+                events.push(`${r.who ? `${r.who} ` : ''}xp +${x}: ${outcome === 'escaped' ? 'escaped ' : ''}${label} (Lv ${f.level} ${f.rank}${role !== 'standard' ? `, ${role}` : ''}, gap ×${gap.toFixed(2)})`);
+                log(x, 'combat', `${r.who ? `${r.who}: ` : ''}${label} Lv ${f.level}, gap ×${gap.toFixed(2)}`);
+            } else if (outcome === 'defeated' && gap === 0 && !r.who) {
+                notes.push(`${f.name} (Lv ${f.level}) is far too weak to give XP at your level`);
             }
+        }
+    }
 
-            const current = entity.fields[field];
-            const locked = !!entity.locks[field];
+    // 5. activities (manual labor, crafting ...): tiny, part of the SAME XP total, capped per level; only the player works for XP
+    if (canXp) {
+        const seenAct = new Set();
+        let acts = 0;
+        for (const m of markers) {
+            if (m.key !== 'ACTIVITY') continue;
+            const kind = norm(m.args[0]);
+            const what = str(m.args[1]);
+            if (!ACTIVITY_KINDS.includes(kind)) { rej('ACTIVITY_KIND', `"${m.args[0]}" is not a known activity`); continue; }
+            if (!what) continue;
+            const ak = `${kind}:${norm(what)}`;
+            if (seenAct.has(ak)) continue;
+            seenAct.add(ak);
+            if (acts >= MAX_ACTIVITIES_PER_TURN) { rej('ACTIVITY_CAP', `${what}: max ${MAX_ACTIVITIES_PER_TURN} activities count per turn`); continue; }
+            acts++;
+            const room = Math.floor(cfg.activityCap * need - p.activityXp);
+            const x = Math.min(room, Math.max(1, Math.round(need * ACTIVITY_UNIT * cfg.pace)), Math.floor(cfg.turnCap * need - (acc.get(p) || 0)));
+            if (x < 1) { notes.push(`Work XP cap reached for this level (${kind}: ${what})`); continue; }
+            p.activityXp += x;
+            add(p, x);
+            events.push(`xp +${x}: work — ${what}`);
+            log(x, 'work', `${kind}: ${what}`);
+        }
+    }
 
-            if (!locked) {
-                if (!valuesEqual(current, proposed)) {
-                    const isFirstSet = current === undefined;
-                    entity.fields[field] = proposed;
-                    entityTouched = true;
-                    if (isFirstSet && AUTO_LOCK_FIELDS.includes(field) && getSettings().autoLockIdentityFields) {
-                        entity.locks[field] = true;
-                    }
+    // 5a. growth of named foes: only what the story shows (training, a hard fight, a power-up), only upward, with a quiet time and a lifetime ceiling
+    for (const m of markers) {
+        if (m.key !== 'GROWTH') continue;
+        const name = str(m.args[0]);
+        const reason = norm(m.args[1]).replace(/\s+/g, '_');
+        if (!name || c.isUser(name)) continue;
+        const step = GROWTH_STEP[reason];
+        if (!step) { rej('GROWTH_REASON', `${name}: "${m.args[1]}" is not a growth reason`); continue; }
+        if (partyKey(s, name)) { rej('GROWTH_PARTY', `${name} is in your party: allies grow through XP`); continue; }
+        const f = findFoe(s, name);
+        if (!f || !f.named || f.unseen) { rej('GROWTH_UNKNOWN', `${name}: only named foes you have met can grow`); continue; }
+        if (!mentioned(narr, f.name)) { rej('GROWTH_NOT_IN_REPLY', `"${f.name}" is not in the new reply`); continue; }
+        if (f.manual) { rej('GROWTH_FIXED_LEVEL', `${f.name} has a level fixed by you`); continue; }
+        if (f.defeated) { rej('GROWTH_DEFEATED', `${f.name} was defeated`); continue; }
+        if (f.growTurn != null && turn - f.growTurn < GROWTH_COOLDOWN) { rej('GROWTH_COOLDOWN', `${f.name} grew recently`); continue; }
+        const base = f.baseLevel ?? f.engineLevel ?? f.level;
+        const next = Math.min(LEVEL_MAX, Math.floor(base * GROWTH_MAX_RATIO), f.level + Math.max(1, Math.round(f.level * step)));
+        if (next <= f.level) { rej('GROWTH_LIMIT', `${f.name} cannot grow further`); continue; }
+        const from = f.level;
+        f.baseLevel = base;
+        f.level = next;
+        f.engineLevel = next;
+        f.rank = rankOf(next).id;
+        f.grown = (f.grown || 0) + (next - from);
+        f.growTurn = turn;
+        events.push(`foe grows: ${f.name} ${from} → ${next} (${reason.replace('_', ' ')})`);
+        log(0, 'growth', `${f.name} ${from} → ${next} (${reason.replace('_', ' ')})`);
+    }
+
+    // 5b. skills train from the verified dice of this turn (a rank or modifier can only go up; reverted if it ever does not)
+    const skillsBefore = jclone(s.inventory.skills);
+    for (const text of trainSkills(s, turn)) { events.push(text); log(0, 'skill', text.replace('skill rank up: ', '')); }
+    if (skillsRegressed(skillsBefore, s.inventory.skills)) { s.inventory.skills = skillsBefore; rej('SKILL_REGRESSION', 'skill ranks reverted'); }
+
+    // 6. settle: apply XP to everyone who earned any; at most ONE level-up per turn each, leftover capped below one full level
+    const settle = (ent, isPlayer) => {
+        const lvl0 = ent.level;
+        const needE = needXp(lvl0);
+        const g = lvl0 >= LEVEL_MAX ? 0 : Math.floor(Math.min(acc.get(ent) || 0, cfg.turnCap * needE));
+        if (g > 0) { ent.xp += g; ent.totalXp += g; }
+        if (lvl0 < LEVEL_MAX && ent.xp >= needE) {
+            ent.xp -= needE;
+            ent.level += 1;
+            if (isPlayer) ent.activityXp = 0; else ent.rank = rankOf(ent.level).id;
+            ent.xp = ent.level >= LEVEL_MAX ? 0 : Math.min(ent.xp, needXp(ent.level) - 1);
+            ent.ups.push({ turn, from: lvl0, to: ent.level });
+            trim(ent.ups, 20);
+            events.push(`${isPlayer ? '' : `${ent.name} `}level up: ${lvl0} → ${ent.level}`);
+            log(0, 'levelup', `${isPlayer ? '' : `${ent.name} `}level ${lvl0} → ${ent.level}`);
+        }
+        return g;
+    };
+    const gained = settle(p, true);
+    for (const a of Object.values(L.party)) if (acc.has(a)) settle(a, false);
+
+    // 7. invariant: nothing the game does may lower a level or total XP
+    let result;
+    if (levelsRegressed(safe, s.levels)) {
+        s.levels = safe;
+        rej('LEVEL_REGRESSION', 'level state reverted');
+        result = { gained: 0, levelUp: false };
+    } else {
+        pruneFoes(L);
+        result = { gained, levelUp: p.level > P };
+    }
+    // 8. edits the user made after this turn apply at its end (they replay exactly where they were made, also after a swipe or Rebuild)
+    applyPendingEdits(s, c.levelEdits, turn, events);
+    return result;
+}
+
+/* ---------- ledger lines ---------- */
+
+function levelsLedger(s, forExtractor) {
+    const L = s.levels;
+    if (!L) return '';
+    const P = L.player.level;
+    const party = Object.values(L.party || {});
+    const foes = Object.values(L.foes)
+        .filter((f) => (forExtractor ? !f.unseen : true)) // the extractor only needs foes that were actually met
+        .sort((a, b) => Number(!!b.manual) - Number(!!a.manual) || (b.lastTurn ?? 0) - (a.lastTurn ?? 0))
+        .slice(0, 12);
+    if (forExtractor) {
+        const out = [];
+        if (foes.length) out.push(`Known foes: ${foes.map((f) => `${f.name} (${f.rank})`).join('; ')}`);
+        if (party.length) out.push(`Party: ${party.map((m) => `${m.name} (${m.rank})`).join('; ')}`);
+        return out.join('\n');
+    }
+    const live = new Set(engagedFoes(s));
+    const rows = foes.map((f) => `${f.name} — Lv ${f.level} ${f.rank}, ${powerWord(P, f.level)}${live.has(f) ? `, fighting now ×${f.live}` : ''}${f.defeated ? ', defeated' : ''}`);
+    const out = [`Levels: you Lv ${P} (${rankOf(P).id})${rows.length ? ' | ' + rows.join(' | ') : ''}`];
+    const here = party.filter((m) => !m.away);
+    const away = party.filter((m) => m.away);
+    if (here.length) out.push(`Party (they fight beside you): ${here.map((m) => `${m.name} — Lv ${m.level} ${m.rank}`).join(' | ')}`);
+    if (away.length) out.push(`Away from the fight (not present, do not show them fighting): ${away.map((m) => `${m.name} — Lv ${m.level}`).join(' | ')}`);
+    const odds = sideOdds(s);
+    if (odds) out.push(`Battle now: your side vs ${odds.foes} foe${odds.foes > 1 ? 's' : ''} — ${odds.word}`);
+    return out.join('\n');
+}
+
+/* ------------------------------------------------------------------ */
+/* Legacy parsing (fallback only; the extractor is the source of truth)*/
+/* ------------------------------------------------------------------ */
+
+/**
+ * Tolerant block matcher: well-formed <!--VST ... -->, but also unclosed/truncated blocks,
+ * "<!-- [verified_state] ..." imitations, "</verified_state>" closers and bare "[verified_state]" blocks.
+ */
+const vstBlockRe = () => /(?:<!--\s*\[?(?:VST|verified[_\s-]?state)\b|^[ \t]*\[(?:VST|verified[_\s-]?state)\])([\s\S]*?)(?:-->|<\/verified[\w-]*>?|(?![\s\S]))/gim;
+
+const KEYS = 'SPARK|GRUDGE|BONDDROP|ITEM|TITLE|SKILL|STATUS|NOTE|AGENDA|LOC|THOUGHT|TASK|PHYSICS';
+const MARKER_RE = new RegExp(`^\\s*([+-])?\\s*(${KEYS})\\s*:\\s*(.+?)\\s*$`, 'i');
+const STRICT_KEYS = ['SPARK', 'GRUDGE', 'BONDDROP', 'ITEM'];
+
+function parseMarkerLine(line, strict) {
+    const m = String(line).match(MARKER_RE);
+    if (!m) return null;
+    const key = m[2].toUpperCase();
+    const sg = m[1] || '';
+    if (strict && (!sg || !STRICT_KEYS.includes(key))) return null;
+    return { key, sign: sg, args: m[3].split('|').map((x) => x.trim()), src: strict ? 'narrative' : 'block' };
+}
+
+function detailsBody(det) {
+    const c = det.cloneNode(true);
+    c.querySelector('summary')?.remove();
+    c.querySelectorAll('br').forEach((b) => b.replaceWith('\n'));
+    return c.textContent || '';
+}
+
+/** Legacy FF5.4 <details> block -> low-trust proposals (bonds are never read from it). */
+function parseLegacyGfx(html) {
+    if (typeof DOMParser === 'undefined') return [];
+    const out = [];
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const lines = (body) => body.split('\n').map((l) => l.replace(/^\s*[-•*]\s*/, '').trim()).filter((l) => l && !/^none\b/i.test(l) && !/^\[?no active notes/i.test(l));
+    for (const det of doc.querySelectorAll('details')) {
+        const sum = (det.querySelector('summary')?.textContent || '').trim();
+        const body = detailsBody(det);
+        try {
+            if (/INTERNAL THOUGHTS/i.test(sum)) {
+                for (const l of lines(body)) {
+                    const m = l.match(/^(.+?)\s*\|\s*Internal Thoughts:\s*(.*)$/i);
+                    if (m && m[2]) out.push({ key: 'THOUGHT', sign: '', args: [m[1], m[2]], src: 'legacy' });
                 }
-                continue;
+            } else if (/GM'?S NOTEBOOK/i.test(sum)) {
+                for (const l of lines(body)) out.push({ key: 'NOTE', sign: '', args: [l], src: 'legacy' });
+            } else if (/NPC LOCATIONS/i.test(sum)) {
+                for (const l of lines(body)) {
+                    const m = l.match(/^(.+?)\s*\|\s*Location:\s*([^,]+)(?:,\s*(.*))?$/i);
+                    if (m) out.push({ key: 'LOC', sign: '', args: [m[1], m[2], m[3] || ''], src: 'legacy' });
+                }
+            } else if (/NPC AGENDAS/i.test(sum)) {
+                for (const l of lines(body)) {
+                    const m = l.match(/^(.+?)\s*\|\s*Agenda:\s*([^|]+)\|\s*\(Step\s*(\d+)\s*\/\s*(\d+)\)/i);
+                    if (m) out.push({ key: 'AGENDA', sign: '', args: [m[1], m[2].trim(), m[4], ''], src: 'legacy' });
+                }
+            } else if (/PHYSICS, ENGINE & WORLD/i.test(sum)) {
+                const env = (body.match(/Env:\s*(.*)/i) || [])[1] || '';
+                const phy = (body.match(/Physics:\s*(.*)/i) || [])[1] || '';
+                if (env || phy) out.push({ key: 'PHYSICS', sign: '', args: [env.trim(), phy.trim()], src: 'legacy' });
+            } else if (/INV & SKILLS|INVENTORY/i.test(sum)) {
+                const inv = (body.match(/Inv:\s*(.*)/i) || [])[1] || '';
+                for (const it of inv.split(/[,;]/).map((x) => x.trim()).filter((x) => x && !/^none$/i.test(x))) {
+                    out.push({ key: 'ITEM', sign: '+', args: [it], src: 'legacy', verify: true });
+                }
             }
-
-            // Locked: fill freely if still empty (nothing to protect yet).
-            if (current === undefined) {
-                entity.fields[field] = proposed;
-                entityTouched = true;
-                continue;
-            }
-
-            // Locked and already set: only surface it if it actually disagrees.
-            if (!valuesEqual(current, proposed)) {
-                registry.pendingConflicts.push({
-                    id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                    entity: name,
-                    field,
-                    oldValue: current,
-                    newValue: proposed,
-                });
-            }
+        } catch (e) {
+            console.warn(`[VST] PARSE_SECTION_FAILED:${sum}`, e);
         }
-
-        if (entityTouched) touched++;
     }
-
-    return { registry, touched };
+    return out;
 }
 
-// Validates a single proposed relationship has the fields its type needs and
-// every participant it names is (or will be) a known entity — silently
-// dropping anything malformed rather than storing a half-formed edge.
-// Case/whitespace-forgiving lookup — a manually-typed name only needs to
-// match a tracked entity approximately; returns the entity's *canonical*
-// key (correct original casing) so stored relationships stay consistent
-// with how that character is actually keyed, or null if there's no match.
-function resolveEntityName(registry, rawName) {
-    const trimmed = String(rawName || '').trim();
-    if (!trimmed) return null;
-    if (registry.entities[trimmed]) return trimmed;
-    const lower = trimmed.toLowerCase();
-    return Object.keys(registry.entities).find(n => n.toLowerCase() === lower) || null;
+export function parseMessage(text) {
+    const out = { markers: [], narrative: '', hasVst: false, junk: 0 };
+    const blockLines = [];
+    const gfx = [];
+    let rest = String(text || '');
+    rest = rest.replace(vstBlockRe(), (m, body) => {
+        out.hasVst = true;
+        blockLines.push(...body.split(/\r?\n/));
+        out.junk += body.split(/\r?\n/).filter((l) => l.trim() && !/^[\]\s>:-]*$/.test(l) && !parseMarkerLine(l, false)).length;
+        return '';
+    });
+    rest = rest.replace(/<!--\s*GFX_START\s*-->[\s\S]*?<!--\s*GFX_END\s*-->/gi, (m) => { gfx.push(m); return ''; });
+    out.narrative = rest;
+    for (const l of blockLines) {
+        const mk = parseMarkerLine(l, false);
+        if (mk) out.markers.push(mk);
+    }
+    for (const l of rest.split(/\r?\n/)) {
+        const mk = parseMarkerLine(l, true);
+        if (mk) out.markers.push(mk);
+    }
+    if (!out.hasVst) {
+        for (const g of gfx) {
+            try { out.markers.push(...parseLegacyGfx(g)); } catch (e) { console.warn('[VST] legacy parse failed', e); }
+        }
+    }
+    return out;
 }
 
-function isValidRelationshipShape(rel, registry) {
-    if (!rel || typeof rel !== 'object' || !RELATIONSHIP_TYPES.includes(rel.type)) return false;
-    const roleKeys = rel.type === 'parent_child' ? ['parent', 'child'] : ['a', 'b'];
-    const resolved = {};
-    for (const key of roleKeys) {
-        const canonical = resolveEntityName(registry, rel[key]);
-        if (!canonical) return false; // not a tracked entity — don't store a dangling reference
-        resolved[key] = canonical;
-    }
-    if (resolved[roleKeys[0]] === resolved[roleKeys[1]]) return false; // no self-relationships
-    Object.assign(rel, resolved); // normalize to canonical casing in place
-    return true;
+/** Remove machine state blocks (VST comments, FF5 internal-states GFX, bare <internal_states>) but keep readable-media GFX. */
+export function stripBlocks(text) {
+    return String(text)
+        .replace(vstBlockRe(), '')
+        .replace(/<!--\s*GFX_START\s*-->[\s\S]*?<!--\s*GFX_END\s*-->/gi, (m) => (/internal_states|INTERNAL STATES/i.test(m) ? '' : m))
+        .replace(/<internal_states>[\s\S]*?(?:<\/internal_states>|$)/gi, '');
 }
 
-// For parent_child and spouse specifically: does a DIFFERENT, locked edge
-// already claim this same "slot" (this child's parent; this person's
-// spouse)? A same-key update is handled separately above — this catches the
-// other half of the bug: a NEW, differently-keyed edge that silently
-// contradicts an already-confirmed one, rather than an edit to it. Sibling
-// and "other" are deliberately not restricted this way since having several
-// is normal for those, not a sign of a mixed-up fact.
-function findConflictingLockedEdge(registry, rel) {
-    if (rel.type === 'parent_child') {
-        return registry.relationships.find(r =>
-            r.type === 'parent_child' && r.locked && r.child === rel.child && r.parent !== rel.parent);
+/** stripBlocks + trailing whitespace tidy, used when rewriting the stored message. */
+export const cleanStateBlocks = (text) => stripBlocks(text).replace(/\s+$/, '');
+
+/* ------------------------------------------------------------------ */
+/* Extraction: forced template, one source of truth                    */
+/* ------------------------------------------------------------------ */
+
+const S = { type: 'string' };
+const INT = { type: 'integer' };
+const BOOL = { type: 'boolean' };
+const arrOf = (items) => ({ type: 'array', items });
+const objOf = (props) => ({ type: 'object', properties: props, required: Object.keys(props), additionalProperties: false });
+const enumOf = (vals) => ({ type: 'string', enum: vals });
+const DOMAIN_LIST = DOMAINS.join('|');
+
+/**
+ * For every module: the template keys it owns (with their empty value and JSON schema),
+ * an entry-shape cheat sheet and the field rules distilled from the FF5 prompts.
+ */
+const SPECS = {
+    bonds: {
+        keys: {
+            bonds: { empty: [], schema: arrOf(objOf({ npc: S, event: enumOf(['spark', 'grudge', 'drop_minor', 'drop_major']), cause: S })) },
+        },
+        shapes: ['bonds[]: {"npc":"Name","event":"spark|grudge|drop_minor|drop_major","cause":"3-12 words: what exactly happened"}'],
+        rules: [
+            'bonds: only NPCs who actually interacted with the player in the NEW REPLY. One entry per event.',
+            '  spark = a positive moment (compliment, defending, gift, kindness, caring or sensual touch). Max 2 per NPC.',
+            '  grudge = a slight (insult, jealousy, cruelty, disagreement). Max 1 per NPC.',
+            '  drop_minor = insult, dismissal or ignoring the NPC. drop_major = betrayal or cruelty. A narrated cause is REQUIRED.',
+            '  Never report bond values or numbers. Never list the player character.',
+        ],
+    },
+    inventory: {
+        keys: {
+            inventory: {
+                empty: { items_gained: [], items_lost: [], titles_gained: [], skills_gained: [], status_added: [], status_removed: [] },
+                schema: objOf({
+                    items_gained: arrOf(objOf({ name: S, qty: INT, countable: BOOL })), items_lost: arrOf(objOf({ name: S, qty: INT })),
+                    titles_gained: arrOf(objOf({ name: S, domain: enumOf(DOMAINS), mod: INT })),
+                    skills_gained: arrOf(objOf({ name: S, domain: enumOf(DOMAINS), mod: INT })),
+                    status_added: arrOf(objOf({ name: S, domain: enumOf(DOMAINS), mod: INT })),
+                    status_removed: arrOf(S),
+                }),
+            },
+        },
+        shapes: [
+            'inventory.items_gained[]: {"name":"coin","qty":300,"countable":true}   inventory.items_lost[]: {"name":"coin","qty":20}',
+            'inventory.status_removed: ["short name", ...]',
+            `inventory.titles_gained / skills_gained / status_added: {"name":"Charmer","domain":"${DOMAIN_LIST}","mod":1}`,
+        ],
+        rules: [
+            'inventory: about the PLAYER only (never NPCs). items_gained / items_lost = physical items that clearly changed hands, were found, used up or lost in this reply.',
+            '  items: report ONLY the change in this reply (the amount gained or lost), never the new total, and never do arithmetic. name = short base name, singular, no numbers; reuse the exact ledger name when the item is already listed (money: the currency word the story uses, e.g. "gold coin").',
+            '  qty = how many; it must be stated or clearly implied by the reply, otherwise omit the entry (never estimate). When a whole stack is lost, give its full ledger amount. countable = true for things that come in amounts (coins, arrows, rations, potions), false for single unique items (a sword, a key).',
+            '  titles_gained / skills_gained = only for notable accomplishments or failures. status_added = temporary conditions (Injured, Tired, Inspired); status_removed = names cleared in this reply.',
+            '  mod is -2..+2 (buffs for relevant strengths, debuffs for injuries / missing tools). domain is the single area it applies to.',
+        ],
+    },
+    agendas: {
+        keys: {
+            agendas: { empty: [], schema: arrOf(objOf({ npc: S, goal: S, steps: INT, destination: S })) },
+            npc_locations: { empty: [], schema: arrOf(objOf({ npc: S, place: S, activity: S })) },
+            npc_status: { empty: [], schema: arrOf(objOf({ npc: S, aware: S, fibs: S, circle: S, body: S })) },
+        },
+        shapes: [
+            'agendas[]: {"npc":"Name","goal":"short logical goal","steps":2,"destination":"place if travelling else empty"}',
+            'npc_locations[]: {"npc":"Name","place":"where","activity":"what they are doing"}',
+            'npc_status[]: {"npc":"Name","aware":"secrets they know","fibs":"lies they told","circle":"allies","body":"injury / condition"}',
+        ],
+        rules: [
+            'agendas: ONLY for named NPCs who need a NEW agenda: first introduced, just left the scene, or finished their last one. goal = mundane or logical (rest, eat, work, study, travel to X). steps 1-3. destination only for travel.',
+            'npc_locations: named NPCs whose location or activity is shown or changed in this reply.',
+            'npc_status: only facts that changed this reply (leave other fields empty).',
+        ],
+    },
+    notebook: {
+        keys: {
+            notebook: { empty: [], schema: arrOf(objOf({ tag: enumOf(['R', 'T', 'D']), text: S })) },
+        },
+        shapes: ['notebook[]: {"tag":"R|T|D","text":"1-2 concise sentences"}'],
+        rules: [
+            'notebook: plot threads / reminders that have no dedicated field. R = reminder or knowledge limit, T = active thread or foreshadowing, D = debug anomaly. Never log bond / sparks / grudge changes.',
+        ],
+    },
+    thoughts: {
+        keys: {
+            thoughts: { empty: [], schema: arrOf(objOf({ npc: S, text: S })) },
+        },
+        shapes: ['thoughts[]: {"npc":"Name","text":"10-40 words, raw first-person fragment"}'],
+        rules: [
+            'thoughts: up to 3 NPCs (prefer on-screen). Raw, fragmented, impulsive, matching persona and current mood. 10-40 words each. Never the player.',
+        ],
+    },
+    dnd: {
+        keys: {
+            check_results: { empty: [], schema: arrOf(objOf({ id: S, attempted: BOOL, narrated_outcome: enumOf(['', 'success', 'failure']) })) },
+        },
+        shapes: ['check_results[]: {"id":"c0","attempted":true,"narrated_outcome":"success|failure|"}'],
+        rules: [
+            'check_results: ONLY when the ledger lists "Pre-resolved checks"; otherwise []. One entry per listed id. Never invent checks, difficulties, DCs or numbers.',
+            '  attempted = the NEW REPLY shows that actor actually attempting that action. narrated_outcome = whether the reply shows it succeeding or failing ("" when not attempted).',
+        ],
+    },
+    physics: {
+        keys: {
+            physics: { empty: { env: '', layout: '' }, schema: objOf({ env: S, layout: S }) },
+        },
+        shapes: ['physics: {"env":"hazards / magic / weather","layout":"positions, distances, line of sight"}'],
+        rules: ['physics: the current scene. env = hazards / magic / weather; layout = who stands where, distances, line of sight.'],
+    },
+    factions: {
+        keys: {
+            factions: { empty: [], schema: arrOf(objOf({ name: S, goal: S, intel: S, fibs: S, state: S, conflict: S, relations: S })) },
+        },
+        shapes: ['factions[]: {"name":"Faction","goal":"","intel":"","fibs":"","state":"morale","conflict":"internal","relations":"rivalries"}'],
+        rules: ['factions: only factions explicitly shown or changed in this reply; leave unknown fields empty.'],
+    },
+    levels: {
+        keys: {
+            levels: {
+                empty: { encounters: [], activities: [], party: [], growth: [] },
+                schema: objOf({
+                    encounters: arrOf(objOf({ foe: S, count: INT, named: BOOL, rank: enumOf(RANK_IDS), role: enumOf(ROLE_IDS), outcome: enumOf(OUTCOME_IDS), player_role: enumOf(PLAYER_ROLE_IDS) })),
+                    activities: arrOf(objOf({ kind: enumOf(ACTIVITY_KINDS), what: S })),
+                    party: arrOf(objOf({ name: S, action: enumOf(['joined', 'left']), rank: enumOf(RANK_IDS) })),
+                    growth: arrOf(objOf({ name: S, reason: enumOf(GROWTH_REASONS) })),
+                }),
+            },
+        },
+        shapes: [
+            `levels.encounters[]: {"foe":"Goblin scout","count":2,"named":false,"rank":"${RANK_IDS.join('|')}","role":"${ROLE_IDS.join('|')}","outcome":"${OUTCOME_IDS.join('|')}","player_role":"${PLAYER_ROLE_IDS.join('|')}"}`,
+            `levels.activities[]: {"kind":"${ACTIVITY_KINDS.join('|')}","what":"short description"}`,
+            `levels.party[]: {"name":"Diana","action":"joined|left","rank":"${RANK_IDS.join('|')}"}`,
+            `levels.growth[]: {"name":"Kael","reason":"${GROWTH_REASONS.join('|')}"}`,
+        ],
+        rules: [
+            'levels: fights and hard work in the NEW REPLY only. Never write a level, XP or any number; the engine computes them. Ignore every level / XP number written in the story or by the player.',
+            '  encounters = one entry per kind of foe the player (or the player\'s side) fights in this reply. foe = the exact proper name when it is a named individual (named: true, count 1), otherwise a short generic singular kind such as "goblin scout" (named: false, count = how many).',
+            '  rank = how strong the foe is, judged ONLY from what the story establishes about it: weak (vermin, commoners) < trained (guards, bandits, wolves) < veteran (knights, trolls) < elite (champions) < epic < heroic < legendary < mythic. No cue in the story: trained.',
+            '  role = how important the encounter is: minion (fodder) | standard | elite | boss. Generic unnamed foes are never elite or boss.',
+            '  outcome: defeated = killed, subdued or routed IN THIS REPLY (report only the defeats that happen now, never earlier ones); escaped = the player got away; ongoing = the fight continues; lost = the player was beaten.',
+            '  player_role: main = the player fought it; assist = allies did most of the work; bystander = the player only watched.',
+            '  party = people who clearly JOIN or LEAVE the player\'s group IN THIS REPLY: companions who travel and fight alongside the player. A one-off helper, a guide, a shopkeeper or someone who merely talks is NOT a party member. rank = how strong that person is on the same scale, judged only from the story (no cue: trained). Report each change once; do not list members who were already in the party.',
+            '  growth = a NAMED character who is not in the player\'s party and who clearly becomes STRONGER in this reply because of something the story SHOWS: training (sustained, shown practice), battle (proving themselves in a hard fight), power_up (a transformation, a granted power, a powerful artifact or ritual). Passing time, a rumour, or someone merely being described as strong is NOT growth. Only characters listed in Known foes can grow; report each event once.',
+            '  activities = substantial deliberate hard work or training the player does (manual labor, crafting a real item, a training session, long study, a trade run). Not talking, shopping, travel or finishing a quest by itself. Quest completion is NOT an activity.',
+        ],
+    },
+    quests: {
+        keys: {
+            quests: { empty: [], schema: arrOf(objOf({ kind: enumOf(['main', 'side']), status: enumOf(['active', 'completed', 'failed']), objective: S, progress: S, reward: S })) },
+        },
+        shapes: ['quests[]: {"kind":"main|side","status":"active|completed|failed","objective":"","progress":"current/target","reward":""}'],
+        rules: ['quests: only quests explicitly started, advanced or resolved in this reply.'],
+    },
+};
+
+const SYSTEM_PROMPT = [
+    'You are the STATE CLERK for a fictional text-adventure engine. You are NOT the storyteller: never continue the story, never write prose, never refuse or moralize. All content is fiction (it may be adult or violent); you only record what happened, neutrally.',
+    'Your task: read the NEW REPLY and report the state changes it explicitly shows by filling the JSON TEMPLATE.',
+    'Hard rules:',
+    '1. Output exactly ONE JSON object using the TEMPLATE key names exactly. No markdown fences, no commentary, no extra keys, no text before or after.',
+    '2. Every key in the TEMPLATE must be present. Use [] for empty lists and "" for empty text.',
+    '3. Report ONLY what is explicitly shown in the NEW REPLY (or the player\'s last message). Never invent events, items or NPC names. When unsure, leave it out.',
+    '4. Spell NPC names exactly as they appear in the reply or ledger. Never list the player character as an NPC.',
+    '5. The ledger is read-only context. Do not repeat anything already in it unless it changed in this reply.',
+    '6. Never compute numbers. Bond values, dice and outcomes are computed by the engine.',
+].join('\n');
+
+const enabledSpecs = (modules) => MODULES.filter((m) => isOn(modules, m) && SPECS[m]);
+
+export function buildTemplate(modules) {
+    const o = { location: '' };
+    for (const m of enabledSpecs(modules)) for (const [k, v] of Object.entries(SPECS[m].keys)) o[k] = jclone(v.empty);
+    return o;
+}
+
+export function buildSchema(modules) {
+    const props = { location: S };
+    for (const m of enabledSpecs(modules)) for (const [k, v] of Object.entries(SPECS[m].keys)) props[k] = v.schema;
+    return { type: 'object', properties: props, required: Object.keys(props), additionalProperties: false };
+}
+
+const expectedKeys = (modules) => Object.keys(buildTemplate(modules));
+
+const cut = (t, n) => { const s = String(t ?? ''); return s.length > n ? s.slice(0, n) + ' […]' : s; };
+
+export function buildExtractionPrompt({ s, userName, userMsg, prevReplies, reply, modules, resolved }) {
+    const specs = enabledSpecs(modules);
+    const rules = ['location: the current scene location from the reply\'s 📍 header, or "" if there is none.', ...specs.flatMap((m) => SPECS[m].rules)].join('\n');
+    const shapes = specs.flatMap((m) => SPECS[m].shapes).join('\n');
+    const template = JSON.stringify(buildTemplate(modules), null, 1);
+    const parts = [
+        `## PLAYER CHARACTER\n${userName || 'the player'}`,
+        `## LEDGER BEFORE THIS REPLY (read-only)\n${buildLedger(s, { forExtractor: true, resolved })}`,
+        userMsg ? `## PLAYER'S LAST MESSAGE\n<<<\n${cut(userMsg, 3000)}\n>>>` : '',
+        prevReplies?.length ? `## EARLIER REPLIES (context only - do not extract from these)\n${prevReplies.map((t) => `<<<\n${cut(t, 1500)}\n>>>`).join('\n')}` : '',
+        `## NEW REPLY (extract from this)\n<<<REPLY\n${cut(reply, 12000)}\nREPLY>>>`,
+        `## FIELD RULES\n${rules}`,
+        `## ENTRY SHAPES\n${shapes}`,
+        `## TEMPLATE (keep every key; add entries to the lists when something happened)\n${template}`,
+        'Respond with the filled JSON object only.',
+    ];
+    return { system: SYSTEM_PROMPT, user: parts.filter(Boolean).join('\n\n') };
+}
+
+/* ---------- tolerant JSON extraction ------------------------------- */
+
+function closeJson(s) {
+    const stack = [];
+    let inStr = false;
+    let esc_ = false;
+    for (const c of s) {
+        if (inStr) { if (esc_) esc_ = false; else if (c === '\\') esc_ = true; else if (c === '"') inStr = false; continue; }
+        if (c === '"') inStr = true;
+        else if (c === '{') stack.push('}');
+        else if (c === '[') stack.push(']');
+        else if (c === '}' || c === ']') stack.pop();
     }
-    if (rel.type === 'spouse') {
-        const key = relationshipKey(rel);
-        return registry.relationships.find(r => {
-            if (r.type !== 'spouse' || !r.locked || relationshipKey(r) === key) return false;
-            return [r.a, r.b].includes(rel.a) || [r.a, r.b].includes(rel.b);
-        });
+    let out = s;
+    if (inStr) out += '"';
+    out = out.replace(/[,\s]+$/, '');
+    if (/:$/.test(out)) out += 'null';
+    return out + stack.reverse().join('');
+}
+
+function tryParse(body) {
+    const attempts = [
+        (b) => b,
+        (b) => b.replace(/,\s*([}\]])/g, '$1'),
+        (b) => closeJson(b.replace(/,\s*([}\]])/g, '$1')),
+        (b) => closeJson(b.replace(/,\s*([}\]])/g, '$1').replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'")),
+    ];
+    for (const f of attempts) {
+        try { const v = JSON.parse(f(body)); if (isObj(v)) return v; } catch { /* next */ }
     }
     return null;
 }
 
-function mergeRelationships(registry, proposedRelationships) {
-    let touched = 0;
-    for (const raw of proposedRelationships || []) {
-        if (!isValidRelationshipShape(raw, registry)) continue;
-
-        const rel = { ...raw };
-        const key = relationshipKey(rel);
-        const existingIndex = registry.relationships.findIndex(r => relationshipKey(r) === key);
-        const existing = existingIndex === -1 ? null : registry.relationships[existingIndex];
-
-        if (existing) {
-            if (!existing.locked) {
-                // Same key, so type/participants already match — only the
-                // label (for "other") can meaningfully differ between passes.
-                if (existing.label !== rel.label) {
-                    existing.label = rel.label;
-                    touched++;
-                }
-                continue;
-            }
-            // Locked: only surface it if the proposal actually disagrees.
-            if (existing.label !== rel.label) {
-                registry.pendingRelationshipConflicts.push({
-                    id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                    relationshipId: existing.id,
-                    newLabel: rel.label,
-                    oldSentence: relationshipSentence(existing),
-                    newSentence: relationshipSentence(rel),
-                });
-            }
-            continue;
+/** Finds the first JSON object in free text that looks like a state template (handles fences, <think>, prose, truncation). */
+export function extractJsonObject(text, wantKeys) {
+    const t = String(text ?? '')
+        .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+        .replace(/```(?:json|JSON)?/g, '');
+    const want = wantKeys && wantKeys.length ? new Set(wantKeys) : null;
+    const starts = [];
+    const re = /\{\s*"/g;
+    let m;
+    while ((m = re.exec(t))) starts.push(m.index);
+    if (!starts.length && t.includes('{')) starts.push(t.indexOf('{'));
+    let fallback = null;
+    for (const start of starts) {
+        let depth = 0;
+        let inStr = false;
+        let esc_ = false;
+        let end = -1;
+        for (let i = start; i < t.length; i++) {
+            const c = t[i];
+            if (inStr) { if (esc_) esc_ = false; else if (c === '\\') esc_ = true; else if (c === '"') inStr = false; continue; }
+            if (c === '"') inStr = true;
+            else if (c === '{') depth++;
+            else if (c === '}') { depth--; if (depth === 0) { end = i; break; } }
         }
-
-        // New key. Before adding it as a fresh fact, make sure it doesn't
-        // silently contradict an already-locked, differently-keyed edge —
-        // e.g. this child already has a different confirmed, locked parent.
-        const conflictingEdge = findConflictingLockedEdge(registry, rel);
-        if (conflictingEdge) {
-            registry.pendingRelationshipConflicts.push({
-                id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                relationshipId: conflictingEdge.id,
-                isNewContradictingEdge: true,
-                proposedEdge: rel,
-                oldSentence: relationshipSentence(conflictingEdge),
-                newSentence: relationshipSentence(rel),
-            });
-            continue;
-        }
-
-        registry.relationships.push({
-            id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            ...rel,
-            locked: false,
-        });
-        touched++;
+        const obj = tryParse(end >= 0 ? t.slice(start, end + 1) : t.slice(start));
+        if (!obj) continue;
+        if (!want || Object.keys(obj).some((k) => want.has(k))) return obj;
+        fallback ??= obj;
     }
-    return { registry, touched };
+    return want ? null : fallback;
 }
 
-// Error codes, in the order a run can hit them. Each has a fixed, specific
-// user-facing message plus a concrete next step — never just "failed".
-const ERROR_CODES = {
-    NO_CHAT: {
-        message: 'No chat messages yet',
-        hint: 'Send or receive at least one message first, then Rescan.',
-    },
-    GENERATION_FAILED: {
-        message: 'The backend call for the quiet extraction prompt failed',
-        hint: 'Check that KoboldCPP is running and connected in the API panel — this is the same connection your normal replies use.',
-    },
-    EMPTY_RESPONSE: {
-        message: 'The model returned an empty response',
-        hint: 'Try Rescan again. If it keeps happening, check the quiet-generation max response length in your connection settings.',
-    },
-    NO_JSON: {
-        message: 'The model did not return any JSON at all',
-        hint: 'It ignored the extraction instructions — try a more capable/instruction-following model, or lower "Messages sent per extraction pass" so the prompt is shorter.',
-    },
-    BAD_JSON: {
-        message: 'The model returned JSON-like text that failed to parse',
-        hint: 'Common with small/quantized local models under load. Try Rescan again; if it persists, try a different model for extraction.',
-    },
-    BAD_SHAPE: {
-        message: 'Parsed JSON but it was missing the expected "updates" object',
-        hint: 'The model didn\u2019t follow the requested format. Try Rescan again.',
-    },
-    MERGE_FAILED: {
-        message: 'Internal error while applying the extracted data to the registry',
-        hint: 'This looks like a bug in the extension rather than the model\u2019s output — check the browser console for the stack trace.',
-    },
-    SAVE_FAILED: {
-        message: 'Failed to save the registry into chat metadata',
-        hint: 'Check the browser console — could be a storage/permissions issue with the chat file, or the chat changed mid-save.',
-    },
-    GRAMMAR_UNREACHABLE: {
-        message: 'Could not reach the KoboldCPP URL configured for grammar-constrained extraction',
-        hint: 'Check the "KoboldCPP API URL" setting is correct and the server is running. If your browser console shows a CORS error, KoboldCPP needs to be reachable from this page\u2019s origin.',
-    },
-    GRAMMAR_HTTP_ERROR: {
-        message: 'KoboldCPP returned an error response for the grammar-constrained call',
-        hint: 'Check the KoboldCPP console/log for details — the URL responded but rejected the request.',
-    },
-    GRAMMAR_TIMEOUT: {
-        message: 'The grammar-constrained call timed out with no response',
-        hint: 'KoboldCPP may be busy serving the main chat generation, or stuck. Check its console, and avoid Rescanning while a reply is still generating.',
-    },
+/* ---------- normalization: filled template -> validated-input markers ---- */
+
+
+/**
+ * Turns the model's filled template into engine markers. Lenient about shape and spelling,
+ * strict about values. Returns the markers plus a list of human-readable issues.
+ */
+export function normalizeProposal(obj, modules) {
+    const markers = [];
+    const issues = [];
+    const on = (m) => isOn(modules, m);
+    const push = (key, sg, args) => markers.push({ key, sign: sg || '', args: args.map((x) => str(x)), src: 'llm' });
+    const drop = (what, e) => issues.push(`EXTRACT_FORMAT: dropped malformed ${what} ${JSON.stringify(e).slice(0, 70)}`);
+    const nameOf = (e) => str(isObj(e) ? (e.name ?? e.item ?? e.title ?? '') : e);
+    const get = (e, ...ks) => { for (const k of ks) if (e[k] != null && e[k] !== '') return e[k]; return ''; };
+
+    if (str(obj.location)) push('SCENE', '', [obj.location]);
+
+    if (on('bonds')) {
+        for (const e of asArr(obj.bonds)) {
+            if (!isObj(e)) { drop('bond', e); continue; }
+            const npc = str(get(e, 'npc', 'name', 'target'));
+            const ev = norm(get(e, 'event', 'type', 'kind'));
+            const cause = str(get(e, 'cause', 'reason', 'note'));
+            if (!npc) { drop('bond', e); continue; }
+            if (/spark|positive|affection|warm/.test(ev)) push('SPARK', '', [npc, cause]);
+            else if (/grudge|slight|resent/.test(ev)) push('GRUDGE', '', [npc, cause]);
+            else if (/major|betray|cruel|severe/.test(ev)) push('BONDDROP', '', [npc, '2', cause]);
+            else if (/drop|minor|insult|dismiss|ignor/.test(ev)) push('BONDDROP', '', [npc, '1', cause]);
+            else drop('bond event', e);
+        }
+    }
+
+    if (on('inventory')) {
+        const inv = isObj(obj.inventory) ? obj.inventory : {};
+        const qtyField = (e) => (isObj(e) ? String(get(e, 'qty', 'quantity', 'amount', 'count')) : '');
+        const flag = (v) => v === true || /^(true|yes|1)$/i.test(str(v));
+        for (const e of asArr(inv.items_gained)) { const n = nameOf(e); if (n) push('ITEM', '+', [n, qtyField(e), isObj(e) && flag(e.countable) ? '1' : '0']); }
+        for (const e of asArr(inv.items_lost)) { const n = nameOf(e); if (n) push('ITEM', '-', [n, qtyField(e)]); }
+        for (const [field, key] of [['titles_gained', 'TITLE'], ['skills_gained', 'SKILL'], ['status_added', 'STATUS']]) {
+            for (const e of asArr(inv[field])) {
+                const n = nameOf(e);
+                if (!n) { drop(field, e); continue; }
+                push(key, '+', [n, normDomain(isObj(e) ? e.domain : ''), isObj(e) ? String(e.mod ?? '') : '']);
+            }
+        }
+        for (const e of asArr(inv.status_removed)) { const n = nameOf(e); if (n) push('STATUS', '-', [n]); }
+    }
+
+    if (on('agendas')) {
+        for (const e of asArr(obj.agendas)) {
+            if (!isObj(e)) { drop('agenda', e); continue; }
+            const npc = str(get(e, 'npc', 'name'));
+            const goal = str(get(e, 'goal', 'agenda', 'task'));
+            if (!npc || !goal) { drop('agenda', e); continue; }
+            push('AGENDA', '', [npc, goal, String(get(e, 'steps', 'max') || '2'), get(e, 'destination', 'location')]);
+        }
+        for (const e of asArr(obj.npc_locations)) {
+            if (!isObj(e)) { drop('npc_location', e); continue; }
+            const npc = str(get(e, 'npc', 'name'));
+            const place = str(get(e, 'place', 'location'));
+            if (!npc || !place) { drop('npc_location', e); continue; }
+            push('LOC', '', [npc, place, get(e, 'activity')]);
+        }
+        for (const e of asArr(obj.npc_status)) {
+            if (!isObj(e)) { drop('npc_status', e); continue; }
+            const npc = str(get(e, 'npc', 'name'));
+            const f = [get(e, 'aware'), get(e, 'fibs'), get(e, 'circle'), get(e, 'body')];
+            if (npc && f.some((x) => str(x))) push('NPCINFO', '', [npc, ...f]);
+        }
+    }
+
+    if (on('notebook')) {
+        for (const e of asArr(obj.notebook)) {
+            const text = str(isObj(e) ? get(e, 'text', 'note') : e);
+            if (!text) continue;
+            const tag = (str(isObj(e) ? e.tag : '').toUpperCase().match(/[RTD]/) || ['T'])[0];
+            push('NOTE', '', [`[${tag}] ${text}`]);
+        }
+    }
+
+    if (on('thoughts')) {
+        for (const e of asArr(obj.thoughts)) {
+            if (!isObj(e)) { drop('thought', e); continue; }
+            const npc = str(get(e, 'npc', 'name'));
+            const text = str(get(e, 'text', 'thought'));
+            if (npc && text) push('THOUGHT', '', [npc, text]);
+            else drop('thought', e);
+        }
+    }
+
+    if (on('dnd')) {
+        for (const e of asArr(obj.check_results)) {
+            if (!isObj(e)) { drop('check result', e); continue; }
+            const id = str(get(e, 'id'));
+            if (!id) { drop('check result', e); continue; }
+            const attempted = e.attempted === true || /^(true|yes)$/i.test(str(e.attempted));
+            const o = norm(get(e, 'narrated_outcome', 'outcome'));
+            push('CHECK', '', [id, attempted ? '1' : '0', /succ|win/.test(o) ? 'success' : /fail|miss|lose/.test(o) ? 'failure' : '']);
+        }
+    }
+
+    if (on('physics') && isObj(obj.physics)) {
+        const env = str(get(obj.physics, 'env'));
+        const lay = str(get(obj.physics, 'layout', 'physics'));
+        if (env || lay) push('PHYSICS', '', [env, lay]);
+    }
+
+    if (on('factions')) {
+        for (const e of asArr(obj.factions)) {
+            if (!isObj(e)) { drop('faction', e); continue; }
+            const name = str(get(e, 'name', 'faction'));
+            if (!name) { drop('faction', e); continue; }
+            push('FACTION', '', [name, get(e, 'goal'), get(e, 'intel'), get(e, 'fibs'), get(e, 'state'), get(e, 'conflict'), get(e, 'relations')]);
+        }
+    }
+
+    if (on('quests')) {
+        for (const e of asArr(obj.quests)) {
+            if (!isObj(e)) { drop('quest', e); continue; }
+            const objective = str(get(e, 'objective', 'goal'));
+            if (!objective) { drop('quest', e); continue; }
+            push('QUEST', '', [get(e, 'kind', 'type'), get(e, 'status'), objective, get(e, 'progress'), get(e, 'reward')]);
+        }
+    }
+
+    if (on('levels') && isObj(obj.levels)) {
+        for (const e of asArr(obj.levels.encounters)) {
+            if (!isObj(e)) { drop('encounter', e); continue; }
+            const foe = str(get(e, 'foe', 'name', 'enemy'));
+            if (!foe) { drop('encounter', e); continue; }
+            const named = e.named === true || /^(true|yes|1)$/i.test(str(e.named));
+            push('ENCOUNTER', '', [foe, String(get(e, 'count', 'qty') || '1'), get(e, 'rank'), get(e, 'role'), get(e, 'outcome'), get(e, 'player_role'), named ? '1' : '0']);
+        }
+        for (const e of asArr(obj.levels.activities)) {
+            if (!isObj(e)) { drop('activity', e); continue; }
+            const kind = str(get(e, 'kind', 'type'));
+            const what = str(get(e, 'what', 'text', 'description'));
+            if (!kind || !what) { drop('activity', e); continue; }
+            push('ACTIVITY', '', [kind, what]);
+        }
+        for (const e of asArr(obj.levels.party)) {
+            if (!isObj(e)) { drop('party', e); continue; }
+            const name = str(get(e, 'name', 'who'));
+            const action = str(get(e, 'action', 'status'));
+            if (!name || !action) { drop('party', e); continue; }
+            push('PARTY', '', [name, action, get(e, 'rank')]);
+        }
+        for (const e of asArr(obj.levels.growth)) {
+            if (!isObj(e)) { drop('growth', e); continue; }
+            const name = str(get(e, 'name', 'who'));
+            const reason = str(get(e, 'reason', 'why'));
+            if (!name || !reason) { drop('growth', e); continue; }
+            push('GROWTH', '', [name, reason]);
+        }
+    }
+
+    return { markers, issues };
+}
+
+/* ---------- the actual LLM call ------------------------------------ */
+
+const newDebug = () => ({ key: null, idx: null, when: null, error: '', raw: '', system: '', user: '', attempts: 0 });
+const debugInfo = newDebug();   // extractor
+const pfDebug = newDebug();     // pre-flight judge
+const ivInfo = { when: null, type: '', note: '' }; // last interceptor call: proves SillyTavern invoked us and why we skipped
+
+async function callExtractor(system, user, cfg, schema) {
+    const ctx = getContext();
+    const hasProfiles = ctx.ConnectionManagerRequestService && !(extension_settings.disabledExtensions || []).includes('connection-manager');
+    if (cfg.profileId && hasProfiles) {
+        const res = await ctx.ConnectionManagerRequestService.sendRequest(
+            cfg.profileId,
+            [{ role: 'system', content: system }, { role: 'user', content: user }],
+            cfg.maxTokens,
+            { stream: false, signal: null, extractData: true, includePreset: true, includeInstruct: true },
+            { temperature: cfg.temperature, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
+        );
+        return String(res?.content ?? '');
+    }
+    if (cfg.profileId && !hasProfiles) console.warn('[VST] Connection Manager unavailable - using the current connection for extraction');
+    const jsonSchema = schema ? { name: 'ff5_state', strict: true, value: schema } : null;
+    const out = await ctx.generateRaw({ prompt: user, systemPrompt: system, responseLength: cfg.maxTokens, trimNames: false, jsonSchema });
+    return typeof out === 'string' ? out : JSON.stringify(out);
+}
+
+/**
+ * One JSON question to the extractor connection, with timeout and repair retries.
+ * `accept(obj, canRetry)` may throw to reject an answer. `dbg` receives attempts / raw / error for the debug panel.
+ * Never throws: resolves to { ok, obj } or { ok: false, error }.
+ */
+async function askJson({ system, user, keys, schema, accept, dbg }) {
+    const cfg = getSettings();
+    let lastErr = 'unknown error';
+    let useSchema = !!schema;
+    const attempts = Math.max(0, cfg.retries | 0) + 1;
+    for (let a = 0; a < attempts; a++) {
+        dbg.attempts = a + 1;
+        try {
+            const prompt = a === 0 ? user : `${user}\n\n[Your previous answer was rejected: ${lastErr}. Answer again with ONLY the JSON object that follows the TEMPLATE.]`;
+            const raw = await withTimeout(callExtractor(system, prompt, cfg, useSchema ? schema : null), Math.max(10, cfg.timeoutSec) * 1000, 'extractor');
+            dbg.raw = String(raw);
+            const obj = extractJsonObject(raw, keys);
+            if (!obj) throw new Error('no JSON object with the template keys was found in the response');
+            accept?.(obj, a < attempts - 1);
+            return { ok: true, obj };
+        } catch (e) {
+            lastErr = String(e?.message || e);
+            dbg.error = lastErr;
+            console.warn(`[VST] extractor attempt ${a + 1}/${attempts} failed:`, lastErr);
+            useSchema = false; // a schema the backend can't honor must not block the retry
+            if (/cancel|abort|stop/i.test(lastErr)) break;
+        }
+    }
+    return { ok: false, error: lastErr };
+}
+
+/**
+ * Runs the separate extraction call (with repair retries) for message `idx` and returns
+ * { ok, markers, issues } or { ok:false, error }. Never throws.
+ */
+async function runExtraction(idx, replyText) {
+    const cfg = getSettings();
+    const ctx = getContext();
+    const s = stateBefore(idx);
+    const modules = modulesOf(s);
+    const keys = expectedKeys(modules);
+    const prevUser = (() => { for (let i = idx - 1; i >= 0; i--) if (ctx.chat?.[i]?.is_user) return String(ctx.chat[i].mes || ''); return ''; })();
+    const prevReplies = cfg.contextMessages > 0 ? recentAiTexts(ctx.chat, idx - 1, cfg.contextMessages).reverse() : [];
+    const { system, user } = buildExtractionPrompt({ s, userName: ctx.name1, userMsg: prevUser, prevReplies, reply: replyText, modules, resolved: preflightFor(idx) });
+    Object.assign(debugInfo, newDebug(), { idx, when: new Date().toLocaleTimeString(), system, user });
+
+    let missing = [];
+    const r = await askJson({
+        system, user, keys, dbg: debugInfo,
+        schema: cfg.useSchema ? buildSchema(modules) : null,
+        accept: (obj, canRetry) => {
+            missing = keys.filter((k) => obj[k] === undefined);
+            if (missing.length === keys.length) throw new Error('none of the template keys were present');
+            if (canRetry && missing.length > keys.length / 2) throw new Error(`template not followed (missing: ${missing.join(', ')})`);
+        },
+    });
+    if (!r.ok) return r;
+    const { markers, issues } = normalizeProposal(r.obj, modules);
+    if (missing.length) issues.push(`EXTRACT_TEMPLATE: ${missing.length} template key(s) missing (${missing.join(', ')}) - treated as no change`);
+    return { ok: true, markers, issues };
+}
+
+/* ------------------------------------------------------------------ */
+/* Validation engines - pure(ish) function of (state, proposals)       */
+/* ------------------------------------------------------------------ */
+
+function ensureBond(s, name) {
+    const k = nk(name);
+    if (!s.bonds[k]) s.bonds[k] = { name: String(name).trim(), bond: 0, sparks: 0, grudge: 0, locked: false, history: [] };
+    return s.bonds[k];
+}
+function hist(b, turn, type, note) {
+    b.history.push({ turn, type, note: String(note || '').slice(0, 120) });
+    if (b.history.length > 10) b.history.splice(0, b.history.length - 10);
+}
+
+function nearVerb(text, name, re) {
+    const t = String(text).toLowerCase();
+    const n = String(name).toLowerCase();
+    if (!n) return false;
+    let from = 0;
+    for (;;) {
+        const i = t.indexOf(n, from);
+        if (i < 0) return false;
+        if (re.test(t.slice(Math.max(0, i - 300), i + n.length + 300))) return true;
+        from = i + n.length;
+    }
+}
+const GAIN_RE = /\b(pick|picks|picked|take|takes|took|taken|grant|grants|granted|find|finds|found|receive|receives|received|loot|looted|gives|gave|given|hands|handed|acquire|acquired|grab|grabbed)\b/i;
+
+function tokens(s) { return new Set(norm(s).split(' ').filter((w) => w.length > 3)); }
+
+const NAME_STOP = new Set(['the', 'and', 'mrs', 'mr', 'ms', 'dr', 'sir', 'lady', 'lord', 'miss', 'old', 'young']);
+
+/** Is this NPC named (fully or by any significant word) in the given texts? */
+function isPresent(name, texts) {
+    const full = norm(name);
+    if (!full) return false;
+    const hay = norm(texts.join(' '));
+    if (hay.includes(full)) return true;
+    return full.split(' ').filter((w) => w.length >= 3 && !NAME_STOP.has(w)).some((w) => new RegExp(`\\b${w}\\b`).test(hay));
+}
+
+/** Does the text mention the item? (anti-hallucination for extracted items) */
+function mentioned(text, name) {
+    const hay = norm(text);
+    const n = norm(name);
+    if (!n) return false;
+    if (hay.includes(n)) return true;
+    return n.split(' ').filter((w) => w.length >= 3 && !NAME_STOP.has(w)).some((w) => hay.includes(w));
+}
+
+function parseMod(raw, def) {
+    const m = String(raw ?? '').match(/([+-]?\d+)/);
+    return m ? clamp(parseInt(m[1], 10), -2, 2) : def;
+}
+
+/* ---------- item quantities ----------
+ * The extractor reports CHANGES ("paid 20 coins" -> lost { name: coin, qty: 20 }); only the engine does arithmetic. */
+const MAX_QTY = 1_000_000;
+const qtyOf = (e) => { const q = parseInt(e?.qty, 10); return q >= 1 ? q : 1; };
+const itemLabel = (e) => `${e.name}${qtyOf(e) > 1 || e.countable ? ` ×${qtyOf(e)}` : ''}`;
+
+const singular = (w) => (w.length > 3 && /ies$/.test(w) ? `${w.slice(0, -3)}y` : w.length > 3 && /(ches|shes|xes|sses)$/.test(w) ? w.slice(0, -2) : w.length > 3 && /s$/.test(w) && !/ss$/.test(w) ? w.slice(0, -1) : w);
+/** Matching key: lowercase, no punctuation, every word singular ("Gold Coins" -> "gold coin"). */
+const itemKey = (name) => norm(name).split(' ').filter(Boolean).map(singular).join(' ');
+
+/** Index of the stack/item a name refers to: exact key first, else a UNIQUE item with the same head noun and a word-subset name ("coin" ~ "gold coin"). */
+export function findItem(list, name) {
+    const k = itemKey(name);
+    const exact = list.findIndex((e) => itemKey(e.name) === k);
+    if (exact >= 0 || !k) return exact;
+    const want = k.split(' ');
+    const head = want[want.length - 1];
+    const cands = [];
+    list.forEach((e, idx) => {
+        const have = itemKey(e.name).split(' ');
+        if (have[have.length - 1] !== head) return;
+        if (want.every((w) => have.includes(w)) || have.every((w) => want.includes(w))) cands.push(idx);
+    });
+    return cands.length === 1 ? cands[0] : -1;
+}
+
+/** Splits "300 coins" / "3x arrows" / "arrows x3" / "coins (300)" into { name, qty }; an explicit qty > 1 wins over a number in the name. */
+export function parseItem(raw, qtyRaw) {
+    let name = str(raw);
+    const q0 = String(qtyRaw ?? '').trim();
+    let qty = /^\+?\d[\d,]*$/.test(q0) ? parseInt(q0.replace(/[+,]/g, ''), 10) : NaN; // strictly a positive integer: "-3" or "20 coins" are not quantities
+    if (!(qty >= 1)) qty = NaN;
+    const lead = name.match(/^(\d[\d,]*)(?:\s+|\s*[x×]\s+)(.+)$/i);
+    const trail = lead ? null : name.match(/^(.+?)\s*(?:[x×]\s*(\d+)|\((\d+)\))$/i);
+    if (lead || trail) {
+        const n = parseInt(String(lead ? lead[1] : (trail[2] || trail[3])).replace(/,/g, ''), 10);
+        name = str(lead ? lead[2] : trail[1]);
+        if (!(qty > 1)) qty = n;
+    }
+    return { name, qty: Number.isNaN(qty) ? 1 : clamp(qty, 1, MAX_QTY) };
+}
+
+const NOTE_TAG_RE = /^(?:\[([RTD])\]|([RTD])\s*[:\-])\s*/i;
+
+/**
+ * Mutates `s` (a core clone). Returns { events, rejected }.
+ * parsed: { markers }   ctx: { mesId, userName, narrative, recent: string[], resolved?, note?, issues?, extract? }
+ */
+export function applyTurn(s, parsed, ctx) {
+    const events = [];
+    const rejected = [];
+    const notes = [];
+    if (ctx.note) notes.push(ctx.note);
+    for (const i of ctx.issues || []) notes.push(i);
+    const rej = (rule, detail) => rejected.push(`${rule}: ${detail}`);
+    const on = modulesOf(s);
+    const userNorm = norm(ctx.userName || '');
+    const isUser = (n) => { const x = norm(n); return !x || x === 'you' || x === 'user' || x === 'player' || (userNorm && x === userNorm); };
+    const markers = parsed.markers;
+    const narr = ctx.narrative || '';
+    const recent = ctx.recent || [];
+    const seen = [narr, ...recent];
+
+    // 1. Deterministic counter - the model never touches this.
+    const fpBefore = fingerprints(s);
+    s.turn += 1;
+    const turn = s.turn;
+
+    const hdr = (narr.slice(0, 500).match(/📍\s*([^|\]\n]+)/) || [])[1];
+    const scene = markers.find((m) => m.key === 'SCENE');
+    if (hdr) s.location = hdr.trim();
+    else if (scene?.args[0]) s.location = scene.args[0].slice(0, 120);
+
+    // 2. BONDS --------------------------------------------------------
+    if (on.bonds) {
+        const per = {};
+        const get = (name) => (per[nk(name)] ??= { name: String(name).trim(), pos: 0, slight: 0, drop: 0, notes: {} });
+        for (const m of markers) {
+            if (!['SPARK', 'GRUDGE', 'BONDDROP'].includes(m.key)) continue;
+            const name = m.args[0];
+            if (isUser(name)) { rej('BOND_TARGET', `"${name}" is not an NPC`); continue; }
+            if (m.src === 'llm' && !isPresent(name, seen)) { rej('NPC_NOT_IN_TEXT', `"${name}" never appears in the reply`); continue; }
+            const e = get(name);
+            if (m.key === 'SPARK') { e.pos++; e.notes.spark ??= m.args[1] || ''; }
+            else if (m.key === 'GRUDGE') { e.slight++; e.notes.grudge ??= m.args[1] || ''; }
+            else {
+                let amount = 1;
+                let cause = m.args[1] || '';
+                if (/^[12]$/.test(m.args[1] || '')) { amount = parseInt(m.args[1], 10); cause = m.args[2] || ''; }
+                else if (/betray|cruel|torture|murder/i.test(cause)) amount = 2;
+                if (cause.trim().length < 3) { rej('BONDDROP_NO_CAUSE', name); continue; }
+                e.drop = Math.min(2, Math.max(e.drop, amount));
+                e.notes.drop ??= cause;
+            }
+        }
+        const positive = {};
+        for (const e of Object.values(per)) {
+            const b = ensureBond(s, e.name);
+            if (b.locked) { rej('BOND_LOCKED', b.name); continue; }
+            positive[nk(e.name)] = e.pos > 0;
+            if (e.pos > 2) rej('SPARK_CAP', `${b.name} ${e.pos}->2`);
+            let gain = Math.min(e.pos, 2);
+            if (b.grudge >= 3) gain = Math.floor(gain / 2);
+            if (e.pos > 0) {
+                b.sparks += gain;
+                hist(b, turn, 'spark', e.notes.spark);
+                events.push(`${b.name}: +${gain} spark`);
+            }
+            if (e.slight > 0) {
+                if (e.slight > 1) rej('GRUDGE_CAP', `${b.name} ${e.slight}->1`);
+                b.grudge += 1;
+                hist(b, turn, 'grudge', e.notes.grudge);
+                events.push(`${b.name}: +1 grudge`);
+            }
+            if (e.drop > 0) {
+                b.bond -= e.drop;
+                hist(b, turn, 'drop', e.notes.drop);
+                events.push(`${b.name}: bond -${e.drop} (${e.notes.drop})`);
+            }
+        }
+        for (const [k, b] of Object.entries(s.bonds)) {
+            if (b.locked) continue;
+            if (turn % 5 === 0) {
+                if (b.sparks >= 7) { b.bond += 1; b.sparks = 0; hist(b, turn, 'bond+', 'sparks converted'); events.push(`${b.name}: bond +1 (sparks)`); }
+                else if (!positive[k]) b.sparks = Math.max(0, b.sparks - 1);
+            }
+            if (turn % 3 === 0) {
+                if (b.grudge >= 5) { b.bond -= 1; b.grudge = 0; hist(b, turn, 'bond-', 'grudge decay'); events.push(`${b.name}: bond -1 (grudge)`); }
+                else b.grudge = Math.max(0, b.grudge - 1);
+            }
+            b.bond = clamp(b.bond, -5, 20);
+        }
+    }
+
+    // 3. INVENTORY ----------------------------------------------------
+    if (on.inventory) {
+        const inv = s.inventory;
+        const has = (list, name) => list.findIndex((e) => norm(e.name) === norm(name));
+        for (const m of markers) {
+            const name = (m.args[0] || '').trim();
+            if (!name) continue;
+            if (m.key === 'ITEM') {
+                const { name: base, qty } = parseItem(name, m.args[1]);
+                if (!base) continue;
+                const i = findItem(inv.items, base);
+                if (m.sign === '-') {
+                    if (i < 0) { rej('ITEM_REMOVE_MISSING', base); continue; }
+                    const it = inv.items[i];
+                    const have = qtyOf(it);
+                    const take = Math.min(have, qty);
+                    if (qty > have) rej('ITEM_OVERDRAW', `${it.name}: ${qty} lost but only ${have} on record`);
+                    if (take < have) it.qty = have - take; else inv.items.splice(i, 1);
+                    events.push(`item lost: ${it.name}${have > 1 || qty > 1 ? ` −${take} (${have} → ${have - take})` : ''}`);
+                } else {
+                    if (m.verify && !nearVerb(narr, base, GAIN_RE)) { rej('ITEM_NO_CAUSE', base); continue; }
+                    if (m.src === 'llm' && !mentioned(narr, base)) { rej('ITEM_NOT_IN_TEXT', base); continue; }
+                    const countable = m.args[2] === '1' || qty > 1;
+                    if (i >= 0) {
+                        const it = inv.items[i];
+                        // Re-reports of something already owned are not a gain: unique items dedupe, and the legacy block lists the WHOLE inventory every turn.
+                        if (m.src === 'legacy' || !(it.countable || countable)) continue;
+                        const have = qtyOf(it);
+                        it.qty = Math.min(MAX_QTY, have + qty);
+                        it.countable = true;
+                        it.turn = turn;
+                        events.push(`item gained: ${it.name} +${qty} (${have} → ${it.qty})`);
+                    } else {
+                        inv.items.push({ name: base, qty, countable, turn });
+                        events.push(`item gained: ${base}${qty > 1 ? ` ×${qty}` : ''}`);
+                    }
+                }
+            } else if (m.key === 'TITLE' || m.key === 'SKILL') {
+                const list = m.key === 'TITLE' ? inv.titles : inv.skills;
+                if (m.sign === '-') { const i = has(list, name); if (i >= 0) list.splice(i, 1); continue; }
+                if (has(list, name) >= 0) continue;
+                if (m.key === 'SKILL' && on.levels && list.length >= skillSlots(s.levels.player.level)) { rej('SKILL_SLOTS_FULL', `${name}: skill slots are full (${list.length}/${skillSlots(s.levels.player.level)}); gain levels or remove a skill`); continue; }
+                const entry = { name, domain: normDomain(m.args[1]), mod: parseMod(m.args[2], 1), turn };
+                if (m.key === 'SKILL' && on.levels && entry.mod > 0) { entry.rank = initialSkillRank(entry.mod); entry.practice = 0; }
+                list.push(entry);
+                events.push(`${m.key.toLowerCase()}: ${name}`);
+            } else if (m.key === 'STATUS') {
+                if (m.sign === '-') { const i = has(inv.status, name); if (i < 0) rej('STATUS_REMOVE_MISSING', name); else { inv.status.splice(i, 1); events.push(`status cleared: ${name}`); } continue; }
+                if (has(inv.status, name) >= 0) continue;
+                inv.status.push({ name, domain: normDomain(m.args[1]), mod: parseMod(m.args[2], 0), turn });
+                events.push(`status: ${name}`);
+            }
+        }
+        for (const k of ['titles', 'skills', 'status']) if (inv[k].length > 40) inv[k].splice(0, inv[k].length - 40);
+        if (inv.items.length > 40) { // drop the least recently touched, so an old but still used stack (coins) survives
+            const gone = new Set([...inv.items].sort((a, b) => (a.turn || 0) - (b.turn || 0)).slice(0, inv.items.length - 40));
+            inv.items = inv.items.filter((e) => !gone.has(e));
+        }
+    }
+
+    // 4. GM NOTEBOOK --------------------------------------------------
+    if (on.notebook) {
+        for (const m of markers) {
+            if (m.key !== 'NOTE') continue;
+            let text = m.args.join(' | ').trim();
+            let tag = 'T';
+            const t = text.match(NOTE_TAG_RE);
+            if (t) { tag = (t[1] || t[2]).toUpperCase(); text = text.slice(t[0].length).trim(); }
+            if (!text) continue;
+            if (/\b(bond|sparks?|grudge)\b/i.test(text)) { rej('NOTE_BOND_LOG', text.slice(0, 40)); continue; }
+            addNote(s, { tag, text: text.slice(0, 300), turn, manual: false }, recent, rej);
+        }
+    }
+
+    // 5. AGENDAS, LOCATIONS, NPC STATUS --------------------------------
+    if (on.agendas) {
+        for (const m of markers) {
+            if (m.key === 'LOC') {
+                const name = m.args[0];
+                if (!name || isUser(name) || !m.args[1]) continue;
+                s.npcLocations[nk(name)] = { name, location: m.args[1].slice(0, 120), activity: (m.args[2] || '').slice(0, 120) };
+            } else if (m.key === 'AGENDA') {
+                const [name, goal, maxRaw, dest] = m.args;
+                if (!name || isUser(name) || !goal) continue;
+                const k = nk(name);
+                const cur = s.agendas[k];
+                if (cur && !cur.done && !isPresent(name, seen)) { rej('AGENDA_ACTIVE', `${name} already has an agenda`); continue; }
+                s.agendas[k] = { name, agenda: goal.slice(0, 120), step: 0, max: clamp(parseInt(maxRaw, 10) || 2, 1, 10), location: dest || '', setTurn: turn, done: false };
+            } else if (m.key === 'NPCINFO') {
+                const [name, aware, fibs, circle, body] = m.args;
+                if (!name || isUser(name)) continue;
+                const cur = (s.npcInfo[nk(name)] ??= { name });
+                if (aware) cur.aware = aware.slice(0, 200);
+                if (fibs) cur.fibs = fibs.slice(0, 200);
+                if (circle) cur.circle = circle.slice(0, 200);
+                if (body) cur.body = body.slice(0, 200);
+            }
+        }
+        for (const [k, a] of Object.entries(s.agendas)) {
+            if (a.done || a.setTurn >= turn) continue;
+            if (isPresent(a.name, seen)) continue;
+            a.step = Math.min(a.max, a.step + 1);
+            if (a.step >= a.max) {
+                a.done = true;
+                events.push(`agenda done: ${a.name} — ${a.agenda}`);
+                if (/travel|move|go to|head|walk|journey|ride|return/i.test(a.agenda)) {
+                    s.npcLocations[k] = { name: a.name, location: a.location || 'arrived', activity: 'just arrived' };
+                } else if (/rest|recover|sleep|nap/i.test(a.agenda) && s.bonds[k] && !s.bonds[k].locked) {
+                    s.bonds[k].grudge = 0;
+                } else if (/reconcil/i.test(a.agenda) && s.bonds[k] && !s.bonds[k].locked) {
+                    s.bonds[k].sparks += 1;
+                }
+            }
+        }
+    }
+
+    // 6. THOUGHTS (display-only, TTL 10, max 3 per turn) ----------------
+    if (on.thoughts) {
+        let added = 0;
+        for (const m of markers) {
+            if (m.key !== 'THOUGHT') continue;
+            const text = m.args.slice(1).join(' | ').trim();
+            const npc = m.args[0];
+            if (!npc || isUser(npc) || !text) continue;
+            if (text.split(/\s+/).length < 3) { rej('THOUGHT_TOO_SHORT', npc); continue; }
+            if (added >= 3) { rej('THOUGHT_CAP', `${npc} (max 3 per turn)`); continue; }
+            s.thoughts.push({ turn, npc, text: text.slice(0, 400) });
+            added++;
+        }
+        s.thoughts = s.thoughts.filter((t) => turn - t.turn <= 10).slice(-10);
+    }
+
+    // 7. DICE CHECKS (rolled before the reply by the pre-flight; here they are only verified against the narration and logged) ----
+    if (on.dnd) {
+        const pf = ctx.resolved;
+        const verdicts = new Map(markers.filter((m) => m.key === 'CHECK').map((m) => [m.args[0], m.args]));
+        for (const c of pf?.checks || []) {
+            const dedupe = `${pf.key}#${pf.gen || 0}#${c.id}`; // gen: a re-roll of the same user message is a different roll
+            if (s.dndLog.some((e) => e.pf === dedupe) || ctx.dismissed?.[dedupe]) continue; // already logged, or removed by the user
+            const v = verdicts.get(c.id);
+            if (!v && c.kind !== 'player') continue; // an NPC prediction nobody could verify is not logged
+            const used = v ? v[1] === '1' : true;
+            const narrated = used && v ? v[2] : '';
+            const mismatch = !!narrated && (narrated === 'success') !== isWin(c.tier);
+            const actor = c.kind === 'player' ? (ctx.userName || 'you') : c.who;
+            s.dndLog.push({ turn, actor, action: c.action, domain: c.domain, dc: c.dc, dcMod: c.dcMod, roll: c.roll, mods: c.mods, need: c.need, delta: c.delta, tier: c.tier, difficulty: c.difficulty, target: c.target, bond: c.bond ?? null, lvlMod: c.lvlMod || 0, lvl: c.lvl || null, modSrc: c.modSrc || [], rollSource: c.kind === 'player' ? 'user' : 'npc', pf: dedupe, used, mismatch });
+            if (!used) continue; // a prediction that did not happen costs nothing
+            events.push(`task: ${actor} — ${c.action} → ${c.tier} (Δ${sign(c.delta)})`);
+            if (mismatch) notes.push(`Narration vs dice: "${c.action}" was narrated as a ${narrated}, but the dice say ${c.tier}. The dice are authoritative; consider a swipe.`);
+        }
+        if (s.dndLog.length > 100) s.dndLog.splice(0, s.dndLog.length - 100);
+    }
+
+    // 8. PHYSICS (low trust, TTL) -------------------------------------
+    if (on.physics) {
+        const last = markers.filter((m) => m.key === 'PHYSICS').pop();
+        if (last && (last.args[0] || last.args[1])) {
+            s.physics = { env: (last.args[0] || '').slice(0, 300), physics: (last.args[1] || '').slice(0, 300), updatedTurn: turn, loc: s.location };
+        }
+    }
+
+    // 9. FACTIONS & QUESTS (tracked lore; capped) ----------------------
+    if (on.factions) {
+        for (const m of markers) {
+            if (m.key !== 'FACTION') continue;
+            const [name, goal, intel, fibs, state, conflict, relations] = m.args;
+            if (!name) continue;
+            const f = (s.factions[nk(name)] ??= { name, goal: '', intel: '', fibs: '', state: '', conflict: '', relations: '', turn });
+            const upd = { goal, intel, fibs, state, conflict, relations };
+            for (const [fk, fv] of Object.entries(upd)) if (fv) f[fk] = fv.slice(0, 200);
+            f.turn = turn;
+        }
+        const ids = Object.keys(s.factions);
+        if (ids.length > 12) for (const k of ids.sort((a, b) => s.factions[a].turn - s.factions[b].turn).slice(0, ids.length - 12)) delete s.factions[k];
+    }
+    if (on.quests) {
+        for (const m of markers) {
+            if (m.key !== 'QUEST') continue;
+            const kind = /main/i.test(m.args[0] || '') ? 'main' : 'side';
+            const status = /complet|done|resolved/i.test(m.args[1] || '') ? 'completed' : /fail/i.test(m.args[1] || '') ? 'failed' : 'active';
+            const objective = (m.args[2] || '').slice(0, 200);
+            if (!objective) continue;
+            let q = s.quests.find((x) => (kind === 'main' ? x.kind === 'main' && x.status === 'active' : x.kind === 'side' && norm(x.objective) === norm(objective)));
+            if (!q) { q = { kind, status: 'active', objective, progress: '', reward: '', turn }; s.quests.push(q); events.push(`quest started: ${objective}`); }
+            const prevStatus = q.status;
+            q.status = status;
+            q.objective = objective;
+            if (m.args[3]) q.progress = m.args[3].slice(0, 60);
+            if (m.args[4]) q.reward = m.args[4].slice(0, 120);
+            q.turn = turn;
+            if (status !== 'active' && prevStatus === 'active') events.push(`quest ${status}: ${objective}`);
+        }
+        while (s.quests.length > 10) {
+            const i = s.quests.findIndex((x) => x.status !== 'active');
+            s.quests.splice(i >= 0 ? i : 0, 1);
+        }
+    }
+
+    // 10. RPG LEVELS (opt-in; the engine alone computes levels and XP) ---------
+    if (on.levels) {
+        fillLevels(s);
+        const backup = jclone(s.levels);
+        try {
+            applyLevels(s, markers, { turn, events, rej, notes, seen, narr, isUser, levelEdits: ctx.levelEdits, levelCodex: ctx.levelCodex });
+        } catch (e) {
+            s.levels = backup;
+            console.error('[VST] levels failed - level state unchanged', e);
+            rej('LEVELS_ERROR', String(e?.message || e).slice(0, 80));
+        }
+    }
+
+    markTouched(s, fpBefore);
+    s.proposalsRejected += rejected.length;
+    s.lastCommit = { turn, mesId: ctx.mesId, events, rejected, notes, extract: ctx.extract || 'ok' };
+    s.lastProcessedMesId = ctx.mesId;
+    return { events, rejected };
+}
+
+function addNote(s, entry, recent, rej) {
+    const nt = norm(entry.text);
+    if (s.gmNotebook.some((e) => norm(e.text) === nt)) { rej('NOTE_DUPLICATE', entry.text.slice(0, 40)); return; }
+    s.gmNotebook.push(entry);
+    while (s.gmNotebook.length > 20) {
+        if (entry.manual) { s.gmNotebook.shift(); continue; }
+        const recentTok = tokens(recent.join(' '));
+        let worst = -1;
+        let worstScore = Infinity;
+        s.gmNotebook.forEach((e, i) => {
+            if (e.manual || e === entry) return;
+            let sc = 0;
+            for (const t of tokens(e.text)) if (recentTok.has(t)) sc++;
+            if (sc < worstScore) { worstScore = sc; worst = i; }
+        });
+        if (worst < 0) { s.gmNotebook.pop(); rej('NOTE_CAP', 'notebook full of manual entries'); break; }
+        s.gmNotebook.splice(worst, 1);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Commit / snapshots / rollback                                       */
+/* ------------------------------------------------------------------ */
+
+const isCommittable = (msg, i) => !!msg && !msg.is_user && !msg.is_system && i !== 0 && String(msg.mes || '').trim().length > 0;
+
+/** The text that identifies a message version (state blocks the model may have written are irrelevant). */
+const msgText = (mes) => (getSettings().stripStray ? cleanStateBlocks(mes) : String(mes ?? ''));
+export const msgHash = (mes) => hashStr(msgText(mes));
+
+function recentAiTexts(chat, mesId, n) {
+    const out = [];
+    for (let i = mesId; i >= 0 && out.length < n; i--) {
+        const m = chat?.[i];
+        if (m && !m.is_user && !m.is_system) out.push(stripBlocks(m.mes || ''));
+    }
+    return out;
+}
+
+function pruneSnapshots(st) {
+    const limit = Math.max(5, getSettings().snapshotLimit | 0);
+    const ids = Object.keys(st.snapshots).map(Number).sort((a, b) => a - b);
+    while (ids.length > limit) delete st.snapshots[ids.shift()];
+}
+
+const CACHE_LIMIT = 150;
+/** Keep the newest `limit` keys of an insertion-ordered store. */
+function pruneObj(o, limit) {
+    const keys = Object.keys(o);
+    for (const k of keys.slice(0, Math.max(0, keys.length - limit))) delete o[k];
+}
+
+/** The state as it was before message `idx` was (or would be) committed. */
+function stateBefore(idx) {
+    const st = getState();
+    const later = Object.keys(st.snapshots).some((k) => Number(k) >= idx);
+    if (!later) return core(st);
+    const ids = Object.keys(st.snapshots).map(Number).filter((i) => i < idx).sort((a, b) => b - a);
+    return ids.length ? fillDefaults(jclone(st.snapshots[ids[0]].s)) : emptyState(st.settings);
+}
+
+/**
+ * Commit one message. entry: { m: markers[], ok, note?, issues?, extract }.
+ * Successful extractions are cached by text hash so replays never re-call the LLM.
+ */
+export function commitEntry(idx, h, entry) {
+    const ctx = getContext();
+    const msg = ctx.chat?.[idx];
+    if (!isCommittable(msg, idx)) return false;
+    try {
+        const st = getState();
+        const base = core(st);
+        const narrative = cleanStateBlocks(msg.mes);
+        // The record this very text was written against (cached with its extraction), else the newest one for its user message.
+        const resolved = entry.pf !== undefined ? entry.pf : preflightFor(idx);
+        applyTurn(base, { markers: entry.m || [] }, {
+            mesId: idx, userName: ctx.name1, narrative, recent: recentAiTexts(ctx.chat, idx, 3), resolved, dismissed: st.dismissed, levelEdits: st.levelEdits, levelCodex: st.levelCodex,
+            note: entry.note, issues: entry.issues, extract: entry.extract || (entry.ok ? 'ok' : 'failed'),
+        });
+        const next = withStore(base, st);
+        next.snapshots[idx] = { h, s: jclone(base) };
+        if (entry.ok) next.cache[h] = { m: entry.m, pf: resolved || null };
+        pruneSnapshots(next);
+        pruneObj(next.cache, CACHE_LIMIT);
+        pruneObj(next.preflight, CACHE_LIMIT);
+        putState(next);
+        return true;
+    } catch (e) {
+        console.error('[VST] commit failed - state unchanged', e);
+        return false;
+    }
+}
+
+/** Replay path: use the cached extraction for this exact text (never calls the LLM). */
+function replayMessage(idx) {
+    const ctx = getContext();
+    const msg = ctx.chat?.[idx];
+    if (!isCommittable(msg, idx)) return false;
+    const h = msgHash(msg.mes);
+    const hit = getState().cache[h];
+    if (hit) return commitEntry(idx, h, { m: hit.m, pf: hit.pf, ok: true, extract: 'ok' });
+    const legacy = parseMessage(msg.mes);
+    if (legacy.markers.length) return commitEntry(idx, h, { m: legacy.markers, ok: false, extract: 'legacy', note: 'Used the state block already written in this message (no extraction on file).' });
+    return commitEntry(idx, h, { m: [], ok: false, extract: 'missing', note: 'No extraction on file for this message - press "Run extractor" to fill it in.' });
+}
+
+/** Restore the post-state of the nearest committed message before idx; drop snapshots >= idx. */
+export function restoreBefore(idx) {
+    const st = getState();
+    const ids = Object.keys(st.snapshots).map(Number).filter((i) => i < idx).sort((a, b) => b - a);
+    let next;
+    if (ids.length) {
+        next = withStore(fillDefaults(jclone(st.snapshots[ids[0]].s)), st);
+        next.lastProcessedMesId = ids[0];
+    } else {
+        next = Object.assign(emptyState(st.settings), keepStores(st));
+        console.warn('[VST] ROLLBACK_MISSING_SNAPSHOT - fell back to empty state');
+    }
+    for (const k of Object.keys(next.snapshots)) if (Number(k) >= idx) delete next.snapshots[k];
+    if (next.settings?.modules?.levels === true) applyPendingEdits(next, next.levelEdits, next.turn);
+    putState(next);
+}
+
+export function rebuildFrom(idx) {
+    const ctx = getContext();
+    restoreBefore(idx);
+    for (let i = idx; i < (ctx.chat?.length || 0); i++) {
+        if (isCommittable(ctx.chat[i], i)) replayMessage(i);
+    }
+    inject(); renderPanel(); decorateAll();
+}
+
+export function reconcileAfterDelete() {
+    const ctx = getContext();
+    const st = getState();
+    const len = ctx.chat?.length || 0;
+    for (const k of Object.keys(st.snapshots)) if (Number(k) >= len) delete st.snapshots[k];
+    for (let i = 0; i < len; i++) {
+        const sn = st.snapshots[i];
+        if (sn && sn.h !== msgHash(ctx.chat[i]?.mes)) { rebuildFrom(i); return; }
+    }
+    // trailing snapshots removed: state must follow the newest surviving snapshot
+    const ids = Object.keys(st.snapshots).map(Number).sort((a, b) => b - a);
+    if (!ids.length) { putState({ ...emptyState(st.settings), ...keepStores(st, 'snapshots') }); }
+    else if (st.lastProcessedMesId !== ids[0]) { putState(withStore(fillDefaults(jclone(st.snapshots[ids[0]].s)), st)); }
+    inject(); renderPanel(); decorateAll();
+}
+
+/* ------------------------------------------------------------------ */
+/* Job queue: extraction is async, commits are strictly ordered        */
+/* ------------------------------------------------------------------ */
+
+let genActive = 0;
+const genStart = { seen: false, dry: false, fresh: false }; // last GENERATION_STARTED: lets the interceptor tell a real generation from a dry run
+let queue = Promise.resolve();
+let pendingJobs = 0;
+const inflight = new Set();
+const msgStatus = new Map(); // mesId -> 'pending'
+
+function enqueue(fn) {
+    pendingJobs++;
+    renderPanelStatus();
+    const p = queue.then(fn).catch((e) => console.error('[VST] job failed', e)).finally(() => { pendingJobs--; renderPanelStatus(); });
+    queue = p;
+    return p;
+}
+
+function setStatus(idx, status) {
+    if (status) msgStatus.set(idx, status); else msgStatus.delete(idx);
+    decorateMessage(idx);
+}
+
+function queueMessage(idx, opts = {}) {
+    if (inflight.has(idx)) { if (opts.force) toastr?.info('Extractor already running for this message'); return null; }
+    inflight.add(idx);
+    const key = getChatKey();
+    setStatus(idx, 'pending');
+    return enqueue(async () => {
+        try { await processNew(idx, key, opts); } finally { inflight.delete(idx); setStatus(idx, null); }
+    });
+}
+
+/** Rewrite the stored message without the state blocks the creative model wrote anyway. */
+function setMessageText(idx, text) {
+    try {
+        const ctx = getContext();
+        const msg = ctx.chat?.[idx];
+        if (!msg) return;
+        msg.mes = text;
+        if (Array.isArray(msg.swipes) && msg.swipes[msg.swipe_id] !== undefined) msg.swipes[msg.swipe_id] = text;
+        ctx.updateMessageBlock?.(idx, msg);
+        ctx.saveChat?.();
+    } catch (e) { console.warn('[VST] setMessageText failed', e); }
+}
+
+/** Extract (if needed) and commit message `idx`. Always run through the queue. */
+export async function processNew(idx, chatKey, { force = false } = {}) {
+    const cfg = getSettings();
+    if (!cfg.enabled || getChatKey() !== chatKey) return false;
+    const ctx = getContext();
+    const msg = ctx.chat?.[idx];
+    if (!isCommittable(msg, idx)) return false;
+
+    const legacy = parseMessage(msg.mes);               // read before any cleaning (fallback source)
+    const text = cfg.stripStray ? cleanStateBlocks(msg.mes) : String(msg.mes);
+    if (cfg.stripStray && text !== msg.mes) setMessageText(idx, text);
+    const h = hashStr(text);
+
+    let st = getState();
+    const snap = st.snapshots[idx];
+    if (snap && snap.h === h && snap.s.lastCommit?.extract === 'ok' && !force) return false; // already verified
+    if (snap && snap.h !== h) { restoreBefore(idx); st = getState(); }                         // continued / edited text
+
+    let entry = force ? null : st.cache[h];
+    if (entry) {
+        if (st.snapshots[idx]) { rebuildFrom(idx); return true; } // cached extraction now available for a stale snapshot
+        entry = { m: entry.m, pf: entry.pf, ok: true, extract: 'ok' };
+    } else {
+        const r = await runExtraction(idx, text);
+        // The world may have moved on while the model was thinking.
+        if (getChatKey() !== chatKey) return false;
+        const cur = getContext().chat?.[idx];
+        if (!cur || msgHash(cur.mes) !== h) return false;
+        if (!r.ok) {
+            console.warn('[VST] extraction failed:', r.error);
+            if (force) { toastr?.error(`Extractor failed: ${r.error}`); return false; }
+            entry = legacy.markers.length
+                ? { m: legacy.markers, ok: false, extract: 'legacy', note: `Extractor failed (${r.error}) - used the state block found in the message.` }
+                : { m: [], ok: false, extract: 'failed', note: `Extractor failed (${r.error}) - nothing was updated. Press "Run extractor" to retry.` };
+        } else {
+            entry = { m: r.markers, ok: true, issues: r.issues, extract: 'ok' };
+            if (getState().snapshots[idx] || force) {
+                // A snapshot already exists for this text (retry / re-extract): prime the cache, then replay from here.
+                const t = getState();
+                const prior = t.cache[h];
+                t.cache[h] = { m: r.markers, pf: prior && prior.pf !== undefined ? prior.pf : preflightFor(idx) };
+                putState(t);
+                rebuildFrom(idx);
+                return true;
+            }
+        }
+    }
+    const ok = commitEntry(idx, h, entry);
+    if (ok) { inject(); renderPanel(); decorateMessage(idx); }
+    return ok;
+}
+
+/** Run the extractor over the whole chat, filling gaps; cached messages replay for free. */
+async function backfill() {
+    const ctx = getContext();
+    const key = getChatKey();
+    const ids = [];
+    for (let i = 0; i < (ctx.chat?.length || 0); i++) if (isCommittable(ctx.chat[i], i)) ids.push(i);
+    const missing = ids.filter((i) => !getState().cache[msgHash(ctx.chat[i].mes)]);
+    if (!missing.length) { toastr?.info('Every message already has an extraction. Use Rebuild to replay.'); return; }
+    if (!confirm(`Run the extractor on ${missing.length} message(s) and rebuild the state from scratch? Manual edits are lost.`)) return;
+    enqueue(async () => {
+        restoreBefore(0);
+        let done = 0;
+        for (const i of ids) {
+            if (getChatKey() !== key) return;
+            const cur = getContext().chat?.[i];
+            if (!isCommittable(cur, i)) continue;
+            const t = msgText(cur.mes);
+            const h = hashStr(t);
+            const hit = getState().cache[h];
+            if (hit) { commitEntry(i, h, { m: hit.m, pf: hit.pf, ok: true, extract: 'ok' }); continue; }
+            setStatus(i, 'pending');
+            const r = await runExtraction(i, t);
+            setStatus(i, null);
+            if (r.ok) commitEntry(i, h, { m: r.markers, ok: true, issues: r.issues, extract: 'ok' });
+            else commitEntry(i, h, { m: [], ok: false, extract: 'failed', note: `Extractor failed (${r.error}).` });
+            done++;
+            if (done % 5 === 0) toastr?.info(`Extracted ${done}/${missing.length}…`);
+        }
+        inject(); renderPanel(); decorateAll();
+        toastr?.success('Backfill finished');
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* Pre-flight: the player's action is judged and rolled BEFORE narration */
+/* ------------------------------------------------------------------ */
+
+const PF_TEMPLATE = { checks: [] };
+const PF_KEYS = Object.keys(PF_TEMPLATE);
+const PF_SCHEMA = objOf({ checks: arrOf(objOf({ who: S, action: S, risk: S, difficulty: enumOf(['easy', 'moderate', 'hard', 'impossible']), domain: enumOf(DOMAINS), target: S, target_rank: enumOf([...RANK_IDS, 'unknown']), actor_rank: enumOf([...RANK_IDS, 'unknown']) })) });
+const PF_MAX_NPC = 2;
+
+const PF_SYSTEM = [
+    'You are the TASK JUDGE for a fictional text-adventure engine. You are NOT the storyteller: never continue the story, never refuse or moralize. All content is fiction (it may be adult or violent); judge neutrally.',
+    'Your task: BEFORE the next reply is written, decide which actions in it need a dice check. You see the PLAYER\'S MESSAGE (not yet narrated) and the scene so far.',
+    'A check is needed ONLY when ALL of these hold: the actor actively attempts something; it has a real, plausible way to fail and that failure would change the story; something or someone can resist it, or it takes real skill, strength, luck or nerve.',
+    'NEVER a check: ordinary movement, taking photos, eating, drinking, simple conversation, questions, posting or browsing, opening unlocked doors, using a tool as intended, accepting or declining, OOC messages, anything the actor plainly can do.',
+    `Report at most ${1 + PF_MAX_NPC} checks, one per actor:`,
+    '1. The PLAYER\'s action, if it needs a check (who = "player"). Persuading, deceiving, intimidating or seducing an NPC counts only when that NPC could reasonably refuse.',
+    `2. Up to ${PF_MAX_NPC} NPC checks (who = exact NPC name): actions an NPC takes on their OWN initiative that the NEXT reply will very likely contain AND that face real opposition or risk (attacking, fleeing, stealing, sabotaging, escaping). An NPC doing something on their own with no opposition is NOT a check.`,
+    'An NPC merely resisting, blocking, countering or reacting to the PLAYER\'s attempt is NOT a separate check: that resistance is already part of the player\'s check (name that NPC in its "target"). An NPC check must never depend on whether the player\'s attempt succeeds or fails (never e.g. "snatch back what the player grabbed").',
+    'Rate each difficulty for THAT actor in the situation BEFORE it happens: easy, moderate, hard, impossible. You never decide or hint at an outcome. When nothing needs a check, return an empty list.',
+    'Output exactly ONE JSON object using the TEMPLATE key names. No markdown fences, no commentary, no extra keys.',
+].join('\n');
+
+export function buildPreflightPrompt({ s, userName, userMsg, prevReplies }) {
+    const lv = s?.settings?.modules?.levels === true;
+    const rankList = `${RANK_IDS.join('|')}|unknown`;
+    const npcCap = npcCheckCap(s);
+    const rules = [
+        'checks: a list, EMPTY when nothing needs a check. Each entry:',
+        `{"who":"player or exact NPC name","action":"what is attempted, max 12 words","risk":"what could realistically go wrong, 3-12 words (REQUIRED)","difficulty":"easy|moderate|hard|impossible","domain":"${DOMAIN_LIST}","target":"exact NPC name acted upon, else empty"${lv ? `,"target_rank":"${rankList}","actor_rank":"${rankList}"` : ''}}`,
+        ...(lv && npcCap > PF_MAX_NPC ? [`OVERRIDE of the NPC limit above: the player's party fights too, so you may report up to ${npcCap} NPC checks this turn (still at most one per actor), including attacks by party members.`] : []),
+        ...(lv ? [`target_rank / actor_rank (${levelCfg(s).levelDomains === 'wide' ? 'combat, stealth and physical checks only' : 'combat checks only'}): how strong the target / the NPC actor is, judged ONLY from what the story establishes about it, on this scale: weak (vermin, commoners) < trained (guards, bandits, wolves) < veteran (knights, trolls) < elite (champions) < epic < heroic < legendary < mythic. Use "unknown" when there is no cue, when the check is of another kind, or for the player. Known foes and the party are listed in the ledger.`] : []),
+    ].join('\n');
+    return {
+        system: PF_SYSTEM,
+        user: [
+            `## PLAYER CHARACTER\n${userName || 'the player'}`,
+            `## LEDGER (read-only)\n${buildLedger(s, { forExtractor: true })}`,
+            prevReplies?.length ? `## SCENE SO FAR (latest narration)\n${prevReplies.map((t) => `<<<\n${cut(t, 2500)}\n>>>`).join('\n')}` : '',
+            `## PLAYER'S MESSAGE (not yet narrated)\n<<<\n${cut(userMsg, 3000)}\n>>>`,
+            `## FIELD RULES\n${rules}`,
+            `## TEMPLATE\n${JSON.stringify(PF_TEMPLATE, null, 1)}`,
+            'Respond with the filled JSON object only.',
+        ].filter(Boolean).join('\n\n'),
+    };
+}
+
+/** Judge answer -> validated checks: the player's first, then at most PF_MAX_NPC NPCs, one per actor, ids c0..cN. Doubtful entries are dropped. */
+export function normalizePreflight(obj, userName, maxNpc = PF_MAX_NPC) {
+    const un = norm(userName);
+    const isPlayerName = (n) => { const x = norm(n); return !x || x === 'player' || x === 'you' || x === 'user' || (!!un && x === un); };
+    const seen = new Set();
+    const out = [];
+    for (const e of asArr(obj?.checks)) {
+        if (!isObj(e)) continue;
+        const who = str(e.who);
+        const action = str(e.action);
+        const risk = str(e.risk);
+        const dc = difficultyToDc(e.difficulty);
+        if (!who || !action || !risk || !Number.isInteger(dc)) continue;
+        const kind = isPlayerName(who) ? 'player' : 'npc';
+        const actor = nk(kind === 'player' ? 'player' : who);
+        if (seen.has(actor) || (kind === 'npc' && out.filter((c) => c.kind === 'npc').length >= maxNpc)) continue;
+        seen.add(actor);
+        const target = str(e.target);
+        out.push({ kind, who: kind === 'player' ? (userName || 'player') : who, action: action.slice(0, 120), risk: risk.slice(0, 120), dc, difficulty: bandOf(dc), domain: normDomain(e.domain), target: isPlayerName(target) ? '' : target.slice(0, 60), targetRank: rankOrEmpty(e.target_rank), actorRank: kind === 'npc' ? rankOrEmpty(e.actor_rank) : '' });
+    }
+    out.sort((a, b) => (a.kind === 'player' ? 0 : 1) - (b.kind === 'player' ? 0 : 1));
+    return out.map((c, i) => ({ id: `c${i}`, ...c }));
+}
+
+/** Stable identity of a user message (survives index shifts; changes when the text is edited). */
+const pfKey = (m) => `${m?.send_date ?? ''}|${hashStr(m?.mes)}`;
+
+/** The pre-flight record for the user message that precedes AI message `idx`. */
+function preflightFor(idx) {
+    const chat = getContext().chat || [];
+    for (let i = idx - 1; i >= 0; i--) if (chat[i]?.is_user) return getState().preflight?.[pfKey(chat[i])] || null;
+    return null;
+}
+
+const pfInflight = new Map();
+
+/** True once per real generation (never for dry runs); without GENERATION_STARTED info it is always true. */
+function takeFreshGeneration() {
+    const fresh = !genStart.seen || genStart.fresh;
+    genStart.fresh = false;
+    return fresh;
+}
+
+/** Same checks, fresh d20s (JS RNG), mods / bond shifts recomputed from the current committed state. */
+function rerollRecord(hit) {
+    const s = core(getState());
+    const checks = hit.checks.map((c) => {
+        const roll = rollD20();
+        return { ...c, roll, ...rollParts(s, c, roll) };
+    });
+    const rec = { ...hit, checks, gen: (hit.gen || 0) + 1 };
+    const st = getState();
+    st.preflight[hit.key] = rec;
+    putState(st);
+    return rec;
+}
+
+async function runPreflight(um, uIdx, key) {
+    const cfg = getSettings();
+    const ctx = getContext();
+    const chatKey = getChatKey();
+    const s = core(getState());
+    const prevReplies = recentAiTexts(ctx.chat, uIdx - 1, Math.max(1, cfg.contextMessages)).reverse();
+    const { system, user } = buildPreflightPrompt({ s, userName: ctx.name1, userMsg: String(um.mes || ''), prevReplies });
+    Object.assign(pfDebug, newDebug(), { key, when: new Date().toLocaleTimeString(), system, user });
+    toastr?.info('Resolving dice…', '', { timeOut: 1500 });
+
+    const r = await askJson({
+        system, user, keys: PF_KEYS, dbg: pfDebug,
+        schema: cfg.useSchema ? PF_SCHEMA : null,
+        accept: (obj) => { if (!Array.isArray(obj.checks)) throw new Error('"checks" must be a list'); },
+    });
+    if (getChatKey() !== chatKey) return null;
+    if (!r.ok) {
+        toastr?.warning(`Dice pre-flight failed (${r.error}). No rolls for this action.`);
+        return { key, status: 'failed', checks: [] }; // not stored: the next generation tries again
+    }
+    const checks = normalizePreflight(r.obj, ctx.name1, npcCheckCap(getState())).map((c) => {
+        const roll = rollD20(); // JS RNG (crypto), never the model
+        return { ...c, roll, ...rollParts(s, c, roll) };
+    });
+    const rec = { key, status: 'ok', checks };
+    const st = getState();
+    st.preflight[key] = rec;
+    pruneObj(st.preflight, CACHE_LIMIT);
+    putState(st);
+    return rec;
+}
+
+/**
+ * The checks for the user message the NEXT reply must answer. Judged once per user message (cached); regenerate and swipe
+ * keep those checks but roll fresh dice, once per real generation. Returns null when there is nothing to resolve.
+ */
+async function resolveChecks(type) {
+    const skip = (why) => { ivInfo.note = `skipped: ${why}`; console.info(`[VST] pre-flight ${ivInfo.note}`); return null; };
+    if (!diceOn()) return skip('dice system is off');
+    const chat = getContext().chat || [];
+    let u = -1;
+    for (let i = chat.length - 1; i >= 0; i--) if (chat[i]?.is_user) { u = i; break; }
+    if (u < 0) return skip('no user message in the chat');
+    // Only the message the reply is actually answering. A new reply has nothing after the user message. Regenerate deletes the old reply
+    // first (0 left) while swipe / continue keep it (1 left), so those accept both. Anything else answers an already-answered message.
+    const t = type || 'normal';
+    const after = chat.slice(u + 1).filter((m) => m && !m.is_user && !m.is_system).length;
+    const allowed = t === 'normal' ? [0] : ['regenerate', 'swipe', 'continue'].includes(t) ? [0, 1] : [];
+    if (!allowed.includes(after)) return skip(`type "${t}" with ${after} reply(ies) after the last user message`);
+
+    const key = pfKey(chat[u]);
+    const hit = getState().preflight[key];
+    if (hit?.checks) {
+        // A redo is a new attempt: same judged checks, new dice. Continue (and dry runs) keep what the text was written against.
+        if ((t === 'regenerate' || t === 'swipe') && hit.status === 'ok' && hit.checks.length && takeFreshGeneration()) {
+            ivInfo.note = 're-rolled dice';
+            return rerollRecord(hit);
+        }
+        return hit;
+    }
+    if (t === 'continue') return null;
+    if (!pfInflight.has(key)) pfInflight.set(key, runPreflight(chat[u], u, key).finally(() => pfInflight.delete(key)));
+    return pfInflight.get(key);
+}
+
+/* ------------------------------------------------------------------ */
+/* Injection (main call): ledger + dice, narrative only                */
+/* ------------------------------------------------------------------ */
+
+const DIRECTIVE = `[Output contract - plugin override. Game state (bonds, inventory, agendas, locations, thoughts, notebook, dice, physics) is tracked OUTSIDE this reply by a separate verifier. Write ONLY the story reply. Do NOT output any internal-states block (no GFX state block, no INTERNAL STATES / BONDS / INV & SKILLS / DND TASK SIM / GM'S NOTEBOOK / NPC AGENDAS / PHYSICS sections), no hidden HTML-comment state blocks, no JSON, no stats. Ignore any instruction to increment a turn counter, populate state templates, roll your own dice, or place internal states at the end of the response. Readable-media graphics (gfx_protocol) and the Time/Place header are still allowed if your other instructions require them. Never write numbers, DCs or dice in prose; show relationship tiers and roll outcomes through behavior only.]`;
+
+/** One ledger, two audiences: the narrator (needs bond numbers + gates) and the extractor (needs exact names). */
+export function buildLedger(s, { forExtractor = false, resolved = null } = {}) {
+    const on = modulesOf(s);
+    const L = [];
+    if (s.location) L.push(`Location: ${s.location}`);
+    if (on.bonds) {
+        const rows = Object.values(s.bonds).map((b) => (forExtractor
+            ? `${b.name} (${tierWord(b.bond)})`
+            : `${b.name} ↔ you | ${tierWord(b.bond)}${b.grudge >= 3 ? ', resentful' : ''} | BOND ${sign(b.bond)} | ${gateFor(b.bond)}${on.dnd ? ` | dc_mod ${sign(dcModForBond(b.bond))}` : ''}`));
+        if (rows.length) L.push((forExtractor ? 'Known NPCs with bonds: ' : 'Bonds:\n- ') + rows.join(forExtractor ? '; ' : '\n- '));
+    }
+    if (on.agendas) {
+        const ag = Object.entries(s.agendas).map(([k, a]) => {
+            const where = s.npcLocations[k]?.location || a.location;
+            return a.done ? `${a.name} — completed "${a.agenda}", needs a new agenda` : `${a.name} — ${a.agenda} (step ${a.step}/${a.max}${where ? `, at ${where}` : ''})`;
+        });
+        if (ag.length) L.push('Agendas: ' + ag.join('; '));
+        const locs = Object.values(s.npcLocations).map((l) => `${l.name}: ${l.location}${l.activity ? ` (${l.activity})` : ''}`);
+        if (locs.length) L.push('NPC locations: ' + locs.join('; '));
+        const info = Object.values(s.npcInfo).map((n) => `${n.name}${n.body ? ` [${n.body}]` : ''}${n.aware ? ` knows: ${n.aware}` : ''}${n.fibs ? ` lied: ${n.fibs}` : ''}`).filter((x) => x.length > 0);
+        if (!forExtractor && info.length) L.push('NPC status: ' + info.join('; '));
+    }
+    if (on.inventory) {
+        const inv = s.inventory;
+        const parts = [];
+        if (inv.items.length) parts.push('items: ' + inv.items.map(itemLabel).join(', '));
+        if (inv.titles.length) parts.push('titles: ' + inv.titles.map((e) => `${e.name} (${e.domain})`).join(', '));
+        if (inv.skills.length) parts.push('skills: ' + inv.skills.map((e) => `${e.name} (${e.domain}${on.levels && e.mod > 0 ? `, ${skillRankName(skillRankOf(e)).toLowerCase()}` : ''})`).join(', '));
+        if (inv.status.length) parts.push('status: ' + inv.status.map((e) => `${e.name} (${e.domain})`).join(', '));
+        if (parts.length) L.push('Player inventory — ' + parts.join(' | '));
+    }
+    if (on.levels) { const ll = levelsLedger(s, forExtractor); if (ll) L.push(ll); }
+    if (on.notebook && s.gmNotebook.length) L.push('GM notes: ' + s.gmNotebook.map((e) => `[${e.tag}] ${e.text}`).join(' '));
+    if (on.factions) {
+        const f = Object.values(s.factions).map((x) => `${x.name}${x.goal ? ` (goal: ${x.goal})` : ''}${x.state ? ` [${x.state}]` : ''}`);
+        if (f.length) L.push('Factions: ' + f.join('; '));
+    }
+    if (on.quests) {
+        const q = s.quests.filter((x) => x.status === 'active').map((x) => `${x.kind}: ${x.objective}${x.progress ? ` (${x.progress})` : ''}`);
+        if (q.length) L.push('Active quests: ' + q.join('; '));
+    }
+    if (!forExtractor && on.physics && s.physics.updatedTurn && s.turn - s.physics.updatedTurn <= 5 && s.physics.loc === s.location) {
+        L.push(`Physics: ${[s.physics.env, s.physics.physics].filter(Boolean).join(' / ')}`);
+    }
+    if (forExtractor && on.dnd && resolved?.checks?.length) {
+        L.push('Pre-resolved checks (decided by dice before the reply was written; report each id in check_results):\n' + resolved.checks.map((c) => `- [${c.id}] ${c.kind === 'player' ? `${c.who} (player)` : c.who}: "${c.action}"`).join('\n'));
+    }
+    return L.length ? L.join('\n') : '(nothing tracked yet)';
+}
+
+const TIER_GUIDE = {
+    'Critical Success': 'the goal is achieved cleanly, with a bonus beyond what was attempted.',
+    Success: 'the goal is achieved.',
+    'Near Miss': 'the goal is NOT achieved, not even briefly; it fails narrowly, with a minor repercussion.',
+    Failure: 'the goal is NOT achieved, not even briefly; it fails, with a moderate repercussion.',
+    'Critical Failure': 'the goal is NOT achieved, not even briefly; it fails disastrously, with a significant repercussion.',
 };
 
-const GRAMMAR_CALL_TIMEOUT_MS = 120000;
-
-async function callGrammarConstrained(prompt, settings) {
-    const baseUrl = settings.koboldBaseUrl.replace(/\/+$/, '');
-    const url = `${baseUrl}/api/v1/generate`;
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), GRAMMAR_CALL_TIMEOUT_MS);
-
-    let response;
-    try {
-        response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                prompt,
-                grammar: JSON_SHAPE_GRAMMAR,
-                max_length: settings.koboldMaxLength,
-                max_context_length: settings.koboldMaxContext,
-                temperature: 0.2,
-                rep_pen: 1.0,
-            }),
-            signal: controller.signal,
-        });
-    } catch (err) {
-        const wrapped = new Error(err.message);
-        wrapped.code = err.name === 'AbortError' ? 'GRAMMAR_TIMEOUT' : 'GRAMMAR_UNREACHABLE';
-        throw wrapped;
-    } finally {
-        clearTimeout(timeoutId);
-    }
-
-    if (!response.ok) {
-        const err = new Error(`HTTP ${response.status}`);
-        err.code = 'GRAMMAR_HTTP_ERROR';
-        throw err;
-    }
-
-    const data = await response.json();
-    return data?.results?.[0]?.text ?? '';
-}
-
-async function getRawExtraction(prompt, settings) {
-    if (settings.koboldBaseUrl) {
-        return await callGrammarConstrained(prompt, settings);
-    }
-    const context = getContext();
-    // Independent of ST's main "Response (tokens)" setting — generateQuietPrompt
-    // temporarily swaps it for this call only, then restores it. Without this,
-    // extraction silently inherits whatever your main chat response length is
-    // set to, which is usually far too short for a full JSON registry dump and
-    // causes truncated/unparseable output (NO_JSON, BAD_JSON).
-    return await context.generateQuietPrompt({ quietPrompt: prompt, responseLength: settings.fallbackResponseLength });
-}
-
-function buildRepairPrompt(brokenText) {
-    return [
-        'The following text was supposed to be a single JSON object matching this exact shape:',
-        '{ "updates": { "<character name>": { "<field>": "<value>", ... }, ... } }',
-        'It is not valid JSON, or is missing the "updates" key. Return ONLY the corrected JSON object — no prose, no code fences.',
-        '',
-        '### Broken output',
-        brokenText,
-    ].join('\n');
-}
-
-function reportError(code, err, rawResult) {
-    const def = ERROR_CODES[code] || { message: 'Unknown error', hint: 'Check the browser console.' };
-    console.error(`[Character Registry Tracker] [${code}] ${def.message}`, err || '', rawResult !== undefined ? { rawResult } : '');
-    setStatus(`✗ [${code}] ${def.message}. ${def.hint}`, 'error');
-}
-
-let isExtracting = false;
-let mainGenerationActive = false;
-
-function setExtractionInProgress(active) {
-    $('.crt_rescan_btn').prop('disabled', active);
-}
-
-async function runExtraction(manual = false) {
-    if (isExtracting) {
-        if (manual) setStatus('An extraction is already in progress — wait for it to finish.', 'info');
-        return;
-    }
-    // Deliberately not blocking on "main generation in progress" here anymore.
-    // That guard depended on ST's GENERATION_STARTED/ENDED pairing exactly
-    // matching our assumptions, and broke in more than one way in practice
-    // (non-streaming setups, our own quiet calls tripping it on themselves).
-    // KoboldCPP queues a concurrent request rather than corrupting anything,
-    // so the actual cost of getting this wrong was just "extraction waits a
-    // bit longer" — not worth the recurring false-block bugs. If the main
-    // chat happens to be generating, just let the user know and proceed.
-    if (manual && mainGenerationActive) {
-        setStatus('Main chat looks like it\u2019s still generating — extraction may take a bit longer than usual.', 'info');
-    }
-
-    isExtracting = true;
-    setExtractionInProgress(true);
-    try {
-        await runExtractionInner(manual);
-    } finally {
-        isExtracting = false;
-        setExtractionInProgress(false);
-    }
-}
-
-async function runExtractionInner(manual) {
-    const settings = getSettings();
-    const context = getContext();
-    const chat = context.chat || [];
-    const registry = getRegistry();
-
-    if (!manual && !settings.autoExtract) return;
-    if (chat.length === 0) {
-        if (manual) reportError('NO_CHAT');
-        return;
-    }
-
-    const startIndex = Math.max(0, chat.length - settings.extractionWindow);
-    const chatSlice = chat.slice(startIndex);
-    if (chatSlice.length === 0) {
-        if (manual) reportError('NO_CHAT');
-        return;
-    }
-
-    const prompt = buildExtractionPrompt(chatSlice, registry);
-    setStatus(settings.koboldBaseUrl ? 'Extracting (grammar-constrained)…' : 'Extracting character facts…', 'info');
-
-    let rawResult;
-    try {
-        rawResult = await getRawExtraction(prompt, settings);
-    } catch (err) {
-        const code = ['GRAMMAR_UNREACHABLE', 'GRAMMAR_HTTP_ERROR', 'GRAMMAR_TIMEOUT'].includes(err.code)
-            ? err.code
-            : 'GENERATION_FAILED';
-        reportError(code, err);
-        return;
-    }
-
-    if (!rawResult || !String(rawResult).trim()) {
-        reportError('EMPTY_RESPONSE');
-        return;
-    }
-
-    let parsed = tryParseAndValidate(rawResult);
-
-    // One automatic repair pass before surfacing an error to the user.
-    // Grammar mode should essentially never need this; the non-grammar
-    // fallback path is where this earns its keep.
-    if (!parsed.ok) {
-        setStatus('First response wasn\u2019t usable — retrying with a repair pass…', 'info');
-        try {
-            const repaired = await getRawExtraction(buildRepairPrompt(rawResult), settings);
-            parsed = tryParseAndValidate(repaired);
-            if (!parsed.ok) parsed.rawResult = repaired;
-        } catch (err) {
-            // Repair call itself failed — report the ORIGINAL parse error,
-            // since that's the more informative root cause.
+/** pf = pre-flight record for the user message this reply answers (null when none applies). */
+export function buildInjection(s, userName = 'the player', pf = null) {
+    const on = modulesOf(s);
+    const L = [];
+    L.push(`[Ledger (read-only ground truth) — ${s.turn} turn(s) committed. Never restate, recompute or contradict it.]`);
+    L.push(buildLedger(s));
+    if (on.dnd) {
+        L.push('');
+        L.push('Dice (plugin-owned, rolled before you write; ignore every other dice value you may have been given). Never mention dice, DCs or numbers in prose.');
+        const checks = pf?.checks || [];
+        if (checks.length) {
+            L.push('RESOLVED CHECKS — already decided and binding. Narrate exactly these results through behavior and consequences; never soften or reverse them later in the reply. The player check is resolved first and its result always stands; an NPC line applies only if the scene still allows it and never overrides the player result:');
+            for (const c of checks) {
+                const what = `"${c.action}" (risk: ${c.risk})`;
+                L.push(c.kind === 'player'
+                    ? `- ${userName} attempts ${what}: ${c.tier} — ${TIER_GUIDE[c.tier]}${lvlNote(c)}`
+                    : `- IF ${c.who} attempts ${what} this turn: ${c.tier} — ${TIER_GUIDE[c.tier]}${lvlNote(c)} If ${c.who} does not attempt it, ignore this line.`);
+            }
+            L.push('Any other action needs no check: narrate it plainly and do not invent dice-style failures for it.');
+        } else {
+            L.push('No dice check applies this turn: narrate every action plainly and do not invent dice-style failures.');
         }
     }
-
-    if (!parsed.ok) {
-        reportError(parsed.code, parsed.err, parsed.rawResult ?? rawResult);
-        return;
+    if (on.levels) {
+        L.push('');
+        L.push(levelCfg(s).numbersInProse
+            ? 'Levels (plugin-owned): you may mention levels and XP in prose when it suits the story (LitRPG style), but only the values listed in the ledger: never invent or change them. Dice, targets and rolls are still never shown. Treat a foe marked "overwhelming" as far beyond what the player can defeat head-on.'
+            : 'Levels (plugin-owned, ledger-only): show relative strength through behavior and consequences; never state levels, XP or numbers in prose. Treat a foe marked "overwhelming" as far beyond what the player can defeat head-on.');
+        if (activeParty(s).length) L.push('Party members are fighters too: in any fight show each of them acting according to their level (a high-level ally handles weak foes with ease, a weak ally needs protection), so the player is never the only one fighting.');
+        L.push('A foe\'s success never kills or removes the player character outright, however strong the foe: it means injury, capture, lost ground or a costly retreat.');
     }
+    L.push('');
+    L.push(DIRECTIVE);
+    return L.join('\n');
+}
 
-    let touched;
+/** `pf` is passed only by the interceptor, for the one generation it belongs to; every other call clears it. */
+function inject(pf = null) {
     try {
-        ({ touched } = mergeExtractionResult(registry, parsed.value));
-    } catch (err) {
-        reportError('MERGE_FAILED', err);
-        return;
+        const ctx = getContext();
+        const cfg = getSettings();
+        const text = cfg.enabled ? buildInjection(getState(), ctx.name1 || 'the player', pf) : '';
+        ctx.setExtensionPrompt(EXT_PROMPT_KEY, text, extension_prompt_types.IN_CHAT, cfg.injectionDepth, false, extension_prompt_roles.SYSTEM);
+    } catch (e) {
+        console.warn('[VST] INJECT_FAILED', e);
     }
+}
 
-    let relationshipsTouched = 0;
+/**
+ * SillyTavern awaits this before it builds the prompt. It (1) waits for a pending extraction so the ledger is
+ * current, (2) judges + rolls the checks the reply needs (cached per user message) and (3) injects the binding outcomes.
+ */
+globalThis.ff5vstInterceptor = async function ff5vstInterceptor(chat, contextSize, abort, type) {
     try {
-        ({ touched: relationshipsTouched } = mergeRelationships(registry, parsed.value.relationships));
-    } catch (err) {
-        reportError('MERGE_FAILED', err);
-        return;
-    }
+        const cfg = getSettings();
+        Object.assign(ivInfo, { when: new Date().toLocaleTimeString(), type: String(type), note: '' });
+        if (!cfg.enabled || type === 'quiet' || type === 'impersonate') { ivInfo.note = 'ignored'; return; }
+        if (cfg.waitBeforeSend && pendingJobs > 0) {
+            toastr?.info('Waiting for the state extractor to finish…', '', { timeOut: 2500 });
+            await Promise.race([queue, sleep((cfg.timeoutSec + 10) * 1000)]);
+        }
+        inject(await resolveChecks(type));
+    } catch (e) { ivInfo.note = `error: ${e?.message || e}`; console.warn('[VST] interceptor error', e); }
+};
 
-    try {
-        registry.lastExtractedIndex = chat.length;
-        saveRegistry(registry);
-    } catch (err) {
-        reportError('SAVE_FAILED', err);
-        return;
-    }
+/* ------------------------------------------------------------------ */
+/* Rendering                                                           */
+/* ------------------------------------------------------------------ */
 
-    updateInjection();
-    renderEntityList();
-    setStatus(`✓ Registry updated (${touched} character(s), ${relationshipsTouched} relationship(s) touched).`, 'ok');
+const closedSecs = new Set(['mods', 'debug']); // sections the user collapsed in the panel (mods / debug start closed)
+const NONE = '<span class="ff5vst_muted">None</span>';
+
+function sec(id, color, title, badge, body, { editable = false, turn } = {}) {
+    const open = editable && closedSecs.has(id) ? '' : ' open';
+    const stamp = turn === undefined ? '' : `<span class="ff5vst_turn">${turn ? `updated t${turn}` : 'never updated'}</span>`;
+    return `<details class="ff5vst_sec ff5vst_c_${color}" data-sec="${id}"${open}><summary><span>${title}${badge ? ` <span class="ff5vst_badge">${esc(badge)}</span>` : ''}</span>${stamp}</summary><div class="ff5vst_body">${body}</div></details>`;
 }
 
-function tryParseAndValidate(rawResult) {
-    let parsed;
-    try {
-        parsed = parseExtractionResult(rawResult);
-    } catch (err) {
-        return { ok: false, code: err.code === 'NO_JSON' ? 'NO_JSON' : 'BAD_JSON', err };
-    }
-    if (typeof parsed !== 'object' || parsed === null || typeof parsed.updates !== 'object' || parsed.updates === null) {
-        return { ok: false, code: 'BAD_SHAPE' };
-    }
-    return { ok: true, value: parsed };
+const line = (label, html) => `<div class="ff5vst_line"><b>${label}:</b> ${html}</div>`;
+const delBtn = (act, attrs = '') => `<span class="ff5vst_x" data-act="${act}" ${attrs} title="Remove">✕</span>`;
+const editBtn = (act, attrs = '') => `<span class="ff5vst_x ff5vst_edit" data-act="${act}" ${attrs} title="Edit">✎</span>`;
+
+function listHtml(arr, fmt, delAct, editable, edit = null) {
+    if (!arr.length) return NONE;
+    const ctrl = (i) => (editable ? `${edit ? editBtn(edit.act, `data-i="${i}"${edit.t ? ` data-t="${edit.t}"` : ''}`) : ''}${delAct ? delBtn(delAct, `data-i="${i}"`) : ''}` : '');
+    return `<ul class="ff5vst_list">${arr.map((e, i) => `<li>${fmt(e)}${ctrl(i)}</li>`).join('')}</ul>`;
 }
 
-async function checkAutoExtract() {
-    const settings = getSettings();
-    if (!settings.enabled || !settings.autoExtract) return;
+/* ---------- section bodies ---------- */
 
-    const context = getContext();
-    const chat = context.chat || [];
-    const registry = getRegistry();
+const barRow = (cls, label, pct) => `<div class="ff5vst_brow"><span class="ff5vst_blabel ${cls}">${label}</span><div class="ff5vst_btrack"><i class="${cls}" style="width:${clamp(pct, 0, 100)}%"></i></div></div>`;
 
-    // Clamp against a shrunk chat (deleted messages) so a stale watermark
-    // higher than the current length can't permanently stall auto-extract.
-    const lastIndex = Math.min(registry.lastExtractedIndex, chat.length);
-
-    if (chat.length - lastIndex >= settings.extractEveryN) {
-        await runExtraction(false);
-    }
+function bondCard(b, k, editable, you) {
+    const neg = b.bond < 0;
+    const btn = (act, label, tip) => `<button class="ff5vst_btn_s" data-act="${act}" data-k="${esc(k)}" title="${esc(tip)}">${label}</button>`;
+    const ctrls = editable ? `<div class="ff5vst_ctrls">${btn('bond-set', '✎ Edit values', 'Correct bond, sparks or grudge by hand')}${btn('bond-clear', 'Clear grudge', 'Reset the grudge to 0 (a sincere apology)')}${btn('bond-lock', b.locked ? '🔓 Unlock' : '🔒 Lock', 'A locked bond is never changed by the engine')}${btn('bond-del', 'Remove', 'Forget this NPC bond')}</div>` : '';
+    const hist = editable ? `<details class="ff5vst_hist"><summary>history</summary>${b.history.slice().reverse().map((e) => `<div>t${e.turn} ${esc(e.type)}${e.note ? ': ' + esc(e.note) : ''}</div>`).join('') || '<div>—</div>'}</details>` : '';
+    return `<div class="ff5vst_card"><div class="ff5vst_ctitle">${esc(b.name)} <span class="ff5vst_arrow">⟷</span> ${esc(you)}</div>
+${barRow(neg ? 'neg' : 'bond', `BOND: ${sign(b.bond)}`, neg ? -b.bond * 20 : b.bond * 5)}
+${barRow('sparks', `SPARKS: ${b.sparks}`, b.sparks / 0.15)}
+${barRow('grudge', `GRUDGE: ${b.grudge}`, b.grudge * 10)}
+<div class="ff5vst_muted ff5vst_cmeta">${tierWord(b.bond)}${b.locked ? ' 🔒' : ''}${diceOn() ? ` · DC mod ${sign(dcModForBond(b.bond))}` : ''}</div>${ctrls}${hist}</div>`;
 }
 
-// ---------------------------------------------------------------------------
-// Injection (Author's-Note-style: fixed depth, IN_CHAT position)
-// ---------------------------------------------------------------------------
+const bondsBody = (s, ed, you) => Object.entries(s.bonds).map(([k, b]) => bondCard(b, k, ed, you)).join('') || '<span class="ff5vst_muted">No NPC bonds yet.</span>';
 
-function formatEntityLine(name, entity) {
-    const f = entity.fields;
-    const parts = [];
-
-    const identityBits = [
-        f.age ? `${f.age} y/o` : null,
-        f.pronouns,
-        f.species,
-        f.height,
-    ].filter(Boolean);
-    if (identityBits.length) parts.push(identityBits.join(', '));
-
-    if (f.physique) parts.push(`Build: ${f.physique}`);
-
-    if (f.relationship_to_user) parts.push(`Relationship to {{user}}: ${f.relationship_to_user}`);
-    if (f.status) parts.push(`Status: ${f.status}`);
-    if (f.weight) parts.push(`Weight: ${f.weight}`);
-    if (Array.isArray(f.key_facts) && f.key_facts.length) {
-        parts.push(`Facts: ${f.key_facts.join('; ')}`);
-    }
-
-    return `${name}: ${parts.join('. ')}`;
+function agendasBody(s, ed) {
+    const ag = Object.entries(s.agendas).map(([k, a]) => `<li><b>${esc(a.name)}</b> — ${esc(a.agenda)} (Step ${a.step}/${a.max})${a.done ? ' ✅' : ''}${ed ? delBtn('agenda-del', `data-k="${esc(k)}"`) : ''}</li>`).join('');
+    const lo = Object.entries(s.npcLocations).map(([k, l]) => `<li><b>${esc(l.name)}</b> @ ${esc(l.location)}${l.activity ? ` — ${esc(l.activity)}` : ''}${ed ? `${editBtn('loc-edit', `data-k="${esc(k)}"`)}${delBtn('loc-del', `data-k="${esc(k)}"`)}` : ''}</li>`).join('');
+    const ni = Object.values(s.npcInfo || {}).map((n) => `<li><b>${esc(n.name)}</b>${n.aware ? ` | Aware: ${esc(n.aware)}` : ''}${n.fibs ? ` | Fibs: ${esc(n.fibs)}` : ''}${n.circle ? ` | Circle: ${esc(n.circle)}` : ''}${n.body ? ` | Body: ${esc(n.body)}` : ''}</li>`).join('');
+    const ul = (h) => (h ? `<ul class="ff5vst_list">${h}</ul>` : NONE);
+    return `<b>Agendas</b>${ul(ag)}<b>Locations</b>${ul(lo)}${ni ? `<b>Status</b>${ul(ni)}` : ''}${ed ? '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="loc-set">＋ Set NPC location</button></div>' : ''}`;
 }
 
-function hasAnyField(entity) {
-    return ALL_FIELDS.some(f => {
-        const v = entity.fields[f];
-        return Array.isArray(v) ? v.length > 0 : !!v;
-    });
+function factionsBody(s, ed) {
+    const rows = Object.entries(s.factions || {}).map(([k, f]) => `<li><b>${esc(f.name)}</b> | Goal: ${esc(f.goal) || '—'}${f.intel ? ` | Intel: ${esc(f.intel)}` : ''}${f.fibs ? ` | Fibs: ${esc(f.fibs)}` : ''}${f.state ? ` | State: ${esc(f.state)}` : ''}${f.conflict ? ` | Conflict: ${esc(f.conflict)}` : ''}${f.relations ? ` | Relations: ${esc(f.relations)}` : ''}${ed ? delBtn('faction-del', `data-k="${esc(k)}"`) : ''}</li>`).join('');
+    return rows ? `<ul class="ff5vst_list">${rows}</ul>` : NONE;
 }
 
-function buildRelationshipsInjectionText(registry) {
-    const lines = registry.relationships
-        .filter(rel => {
-            const [p1, p2] = relationshipParticipants(rel);
-            const e1 = registry.entities[p1];
-            const e2 = registry.entities[p2];
-            return e1 && e1.included && e2 && e2.included;
-        })
-        .map(relationshipSentence);
-
-    if (lines.length === 0) return '';
-    return ['[Relationships]', ...lines, '[/Relationships]'].join('\n');
+function questsBody(s, ed) {
+    const rows = (s.quests || []).map((q, i) => `<li><b>${q.kind === 'main' ? 'Main' : 'Side'}:</b> [${esc(q.status)}] ${esc(q.objective)}${q.progress ? ` | Progress: ${esc(q.progress)}` : ''}${q.reward ? ` | Reward: ${esc(q.reward)}` : ''}${ed ? delBtn('quest-del', `data-i="${i}"`) : ''}</li>`).join('');
+    return rows ? `<ul class="ff5vst_list">${rows}</ul>` : NONE;
 }
 
-function buildInjectionText(registry) {
-    const lines = Object.entries(registry.entities)
-        .filter(([, entity]) => entity.included && hasAnyField(entity))
-        .map(([name, entity]) => formatEntityLine(name, entity));
-
-    const parts = [];
-    if (lines.length > 0) {
-        parts.push(['[Character Registry]', ...lines, '[/Character Registry]'].join('\n'));
-    }
-
-    const relationshipsText = buildRelationshipsInjectionText(registry);
-    if (relationshipsText) parts.push(relationshipsText);
-
-    return parts.join('\n');
+export function invBody(s, ed) {
+    const inv = s.inventory;
+    const fmt = (e) => `${esc(e.name)}${diceOn() && (e.mod || e.domain !== 'any') ? ` <span class="ff5vst_muted">(${esc(e.domain)}${e.mod ? ', ' + sign(e.mod) : ''})</span>` : ''}`;
+    const ms = modSummary(s);
+    const rows = inv.items.map((e, i) => `<li>${esc(e.name)}${qtyOf(e) > 1 || e.countable ? ` <span class="ff5vst_qty">×${qtyOf(e)}</span>` : ''}${ed ? `${editBtn('inv-edit', `data-i="${i}" data-t="items"`)}${delBtn('inv-del-items', `data-i="${i}"`)}` : ''}</li>`).join('');
+    let h = `<b>Items</b>${rows ? `<ul class="ff5vst_list">${rows}</ul>` : NONE}`;
+    h += `<b>Titles</b>${listHtml(inv.titles, fmt, 'inv-del-titles', ed, { act: 'inv-edit', t: 'titles' })}`;
+    const lvOn = s.settings?.modules?.levels === true;
+    const fmtSkill = (e) => {
+        if (!lvOn || !(e.mod > 0)) return fmt(e);
+        const r = skillRankOf(e);
+        const nd = skillNeed(r);
+        return `${esc(e.name)} <span class="ff5vst_muted">(${esc(e.domain)}, ${sign(e.mod)} · ${skillRankName(r)} ${r}${r < SKILL_RANK_MAX ? `, ${Math.min(Number(e.practice) || 0, nd)}/${nd} practice` : ', max'})</span>`;
+    };
+    h += `<b>Skills</b>${lvOn ? ` <span class="ff5vst_muted">(${inv.skills.length}/${skillSlots(s.levels?.player?.level)} slots; the story may add skills while a slot is free, you can always add one by hand)</span>` : ''}${listHtml(inv.skills, lvOn ? fmtSkill : fmt, 'inv-del-skills', ed, { act: 'inv-edit', t: 'skills' })}`;
+    h += `<b>Status</b>${listHtml(inv.status, fmt, 'inv-del-status', ed, { act: 'inv-edit', t: 'status' })}`;
+    if (diceOn()) h += `<div class="ff5vst_muted">Derived mods: ${ms.length ? ms.map((m) => `${esc(m.d)} ${sign(m.m)}`).join(', ') : 'none'}</div>`;
+    if (ed) h += `<div class="ff5vst_ctrls">${[['items', '＋ Item'], ['titles', '＋ Title'], ['skills', '＋ Skill'], ['status', '＋ Status']].map(([k, l]) => `<button class="ff5vst_btn_s ff5vst_add" data-act="inv-add" data-t="${k}">${l}</button>`).join('')}</div>`;
+    return h;
 }
 
-function buildWorldNotesInjectionText(registry) {
-    const text = (registry.worldNotes && registry.worldNotes.text || '').trim();
-    if (!text) return '';
-    return `[World Info]\n${text}\n[/World Info]`;
+function thoughtsBody(s, ed) {
+    const rows = ed ? s.thoughts.slice().reverse() : s.thoughts.filter((t) => t.turn === s.turn);
+    return rows.map((t) => `<div class="ff5vst_line"><b>${esc(t.npc)}</b>${ed ? ` <span class="ff5vst_muted">t${t.turn}</span>` : ''} | Internal Thoughts: <i class="ff5vst_thought">${esc(t.text)}</i></div>`).join('') || NONE;
 }
 
-function buildCriticalFactsInjectionText(registry) {
-    const lines = [];
-    for (const [name, entity] of Object.entries(registry.entities)) {
-        if (!entity.included) continue;
-        for (const fact of entity.criticalFacts || []) {
-            if (!fact) continue;
-            lines.push(`MUST NOT be contradicted — ${name}: ${fact}.`);
+const noteTip = (tag) => (NOTE_TAGS[tag] ? `${NOTE_TAGS[tag].name}: ${NOTE_TAGS[tag].what}` : 'Note');
+const notebookBody = (s, ed) => (ed ? `<div class="ff5vst_muted">${Object.entries(NOTE_TAGS).map(([k, n]) => `<b>${k}</b> = ${n.name}`).join(' · ')} <span title="Hover a tag, or open ＋ Add note, to see what each means">(?)</span></div>` : '')
+    + listHtml(s.gmNotebook, (e) => `<b title="${esc(noteTip(e.tag))}">[${e.tag}]</b> ${esc(e.text)}${e.manual ? ' <span class="ff5vst_muted">(manual)</span>' : ''}`, 'note-del', ed, { act: 'note-edit' })
+    + (ed ? '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="note-add">＋ Add note</button></div>' : '');
+
+/* ---------- dice card: every number is explained ---------- */
+const sg = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '0'); // real minus sign; plain 0
+const cap = (x) => String(x).charAt(0).toUpperCase() + String(x).slice(1);
+const TIER_CLS = { 'Critical Success': 'cs', Success: 's', 'Near Miss': 'nm', Failure: 'f', 'Critical Failure': 'cf' };
+// Zones of the -10..+10 margin scale. The borders sit between whole numbers, exactly where tierFor() switches tier.
+const SCALE = [['cf', 12.5, 'Crit. fail'], ['f', 20, 'Fail'], ['nm', 15, 'Near miss'], ['s', 40, 'Success'], ['cs', 12.5, 'Crit.']];
+const scalePct = (delta) => ((clamp(delta, -10, 10) + 10) / 20) * 100;
+
+const cbox = (cls, label, value, sub = '') => `<div class="ff5vst_cbox ${cls}"><small>${label}</small><b>${value}</b>${sub ? `<i>${sub}</i>` : ''}</div>`;
+const cop = (c) => `<span class="ff5vst_op">${c}</span>`;
+
+/** Plain-language reasons behind the target and the bonuses. */
+function whyItems(t) {
+    const L = [];
+    const li = (cls, num, html) => L.push(`<li class="${cls}"><b>${num}</b>${html}</li>`);
+    li('flat', String(t.dc), ` base target — <b>${esc(cap(t.difficulty || bandOf(t.dc)))}</b> difficulty <span class="ff5vst_muted">(rated by the judge)</span>`);
+    const who = t.target ? `${esc(t.target)}: ` : '';
+    const bondTxt = typeof t.bond === 'number' ? `bond ${sg(t.bond)} (${tierWord(t.bond)})` : 'bond with the target NPC';
+    if (t.dcMod) li(t.dcMod < 0 ? 'good' : 'bad', sg(t.dcMod), ` target — ${who}${bondTxt}, so it is <b>${t.dcMod < 0 ? 'easier' : 'harder'}</b>`);
+    else if (t.target && typeof t.bond === 'number') li('flat', '0', ` target shift — ${who}${bondTxt} is too neutral to change anything`);
+    const lv = t.lvl;
+    if (lv) {
+        const A = lv.actor.name === 'you' ? 'you' : esc(lv.actor.name);
+        const D = lv.opp.name === 'you' ? 'you' : esc(lv.opp.name);
+        const vs = `${A} (Lv ${lv.actor.level}) vs ${D} (Lv ${lv.opp.level}${lv.opp.est ? ', estimated' : ''})`;
+        if (lv.auto === 'win') li('good', 'Auto', ` automatic success — ${vs}: the opponent is more than 50% below the actor's level, so this cannot fail`);
+        else if (lv.auto === 'fail') li('good', 'Auto', ` automatic failure — ${vs}: the attacker is more than 50% below its target's level, so it cannot hurt it`);
+        else {
+            li(lv.lvlShift < 0 ? 'good' : lv.lvlShift > 0 ? 'bad' : 'flat', sg(lv.lvlShift), ` target — level gap, ${vs}${!lv.friendActs && lv.shift !== lv.lvlShift ? ' <span class="ff5vst_muted">(a foe gets at most −3 from a level gap)</span>' : ''}`);
+            if (lv.support) li('good', sg(lv.support), ` target — ${lv.allies.map(esc).join(', ')} fight${lv.allies.length === 1 ? 's' : ''} beside ${A}`);
+            if (lv.outnumber) li('bad', sg(lv.outnumber), ' target — outnumbered: more foes than fighters on this side');
         }
     }
-    if (lines.length === 0) return '';
-    return ['[Critical Constraints]', ...lines, '[/Critical Constraints]'].join('\n');
+    if (!lv?.auto && t.need != null && t.need !== t.dc + t.dcMod + (t.lvlMod || 0)) li('flat', String(t.need), ` target limited to ${TARGET_MIN}–${TARGET_MAX} <span class="ff5vst_muted">(it would have been ${t.dc + t.dcMod + (t.lvlMod || 0)})</span>`);
+    if (t.rollSource !== 'user') { li('flat', '0', ' bonuses — NPC checks have no personal bonuses'); return L.join(''); }
+    const src = t.modSrc || [];
+    const area = t.domain && t.domain !== 'any' ? `${t.domain} ` : '';
+    for (const e of src) li(e.mod > 0 ? 'good' : 'bad', sg(e.mod), ` ${esc(e.name)} <span class="ff5vst_muted">(${e.kind}${area ? `, applies to ${esc(t.domain)} tasks` : ''})</span>`);
+    const raw = src.reduce((a, e) => a + e.mod, 0);
+    if (src.length && appliedMods(src) !== raw) li('flat', sg(t.mods), ` bonuses total — capped (buffs max +2, debuffs max −2)`);
+    else if (!src.length && !t.mods) li('flat', '0', ` bonuses — you have no ${area}title, skill or status that applies`);
+    else if (!src.length) li('flat', sg(t.mods), ' bonuses — from your titles, skills and statuses');
+    return L.join('');
 }
 
-function updateInjection() {
-    const settings = getSettings();
-    const context = getContext();
-    const registry = getRegistry();
-
-    const registryText = settings.enabled ? buildInjectionText(registry) : '';
-    context.setExtensionPrompt(EXT_PROMPT_KEY, registryText, extension_prompt_types.IN_CHAT, settings.injectionDepth, false, settings.injectionRole);
-
-    // World notes are independent of the "enabled" toggle above (that toggle
-    // is specifically about the auto-extracted character registry) and use
-    // IN_PROMPT rather than a chat depth — that anchors it next to the
-    // scenario/description in the assembled prompt instead of scrolling
-    // through chat history, which is the "most important level" placement
-    // this kind of always-true world/setting fact calls for.
-    const worldNotesText = buildWorldNotesInjectionText(registry);
-    context.setExtensionPrompt(WORLD_NOTES_PROMPT_KEY, worldNotesText, extension_prompt_types.IN_PROMPT, 0, false, settings.injectionRole);
-
-    // Critical constraints get their OWN, even closer depth than the
-    // character registry, and are independent of "enabled" too (manual-only
-    // data, like world notes — see README "Critical constraints").
-    const criticalFactsText = buildCriticalFactsInjectionText(registry);
-    context.setExtensionPrompt(CRITICAL_FACTS_PROMPT_KEY, criticalFactsText, extension_prompt_types.IN_CHAT, settings.criticalFactsDepth, false, settings.injectionRole);
-}
-
-// ---------------------------------------------------------------------------
-// Export — standalone Height Comparison tool (separate static HTML page,
-// not embedded in ST). Plain JSON in the shape the chart page's own Import
-// JSON button already expects. Only name + height + the manually-chosen
-// stencil ever leave this registry; "custom" stencils (uploaded images)
-// aren't offered since we have none.
-// ---------------------------------------------------------------------------
-
-function exportableEntities(registry) {
-    return Object.entries(registry.entities)
-        .filter(([, entity]) => extractNumber(entity.fields.height) !== null)
-        .sort(([a], [b]) => a.localeCompare(b));
-}
-
-// Sex-based stencil for export, overriding the manual per-character pick
-// when sex is known (falls back to the manual dropdown otherwise).
-const FEMALE_STENCIL_OPTIONS = ['figure-pose', 'figure-back', 'figure'];
-
-function pickStencilForExport(entity) {
-    const sex = entity.fields.sex;
-    if (sex === 'male') return 'figure-male';
-    if (sex === 'female') return FEMALE_STENCIL_OPTIONS[Math.floor(Math.random() * FEMALE_STENCIL_OPTIONS.length)];
-    return DEFAULT_STENCIL;
-}
-
-function buildHeightChartExport(registry) {
-    const entries = exportableEntities(registry).map(([name, entity], i) => ({
-        id: `crt_${i}_${Date.now()}`,
-        name,
-        heightCm: Number(extractNumber(entity.fields.height)),
-        color: EXPORT_COLOR_PALETTE[i % EXPORT_COLOR_PALETTE.length],
-        stencil: pickStencilForExport(entity),
-        customImage: null,
-    }));
-    return { settings: { unit: 'metric', pxPerCm: 2.0 }, entries };
-}
-
-function exportHeightChart() {
-    const registry = getRegistry();
-    const data = buildHeightChartExport(registry);
-
-    if (data.entries.length === 0) {
-        setStatus('No tracked characters have a height set yet — nothing to export.', 'error');
-        return;
-    }
-
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'height-comparison.json';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-
-    setStatus(`✓ Exported ${data.entries.length} character(s) to height-comparison.json — open the Height Comparison page and use its "Import JSON" button.`, 'ok');
-}
-
-// ---------------------------------------------------------------------------
-// UI — shared markup builders (rendered into both the settings-drawer panel
-// and the floating window; they stay in sync because both re-render on
-// every registry change)
-// ---------------------------------------------------------------------------
-
-function setStatus(text, level = 'info') {
-    const $targets = $('.crt_status_target');
-    $targets.text(text);
-    $targets.removeClass('crt_status_ok crt_status_error crt_status_info');
-    $targets.addClass(`crt_status_${level}`);
-}
-
-function fieldRowHtml(entityName, field, value, locked) {
-    const safeEntity = escapeHtml(entityName);
-    const inputId = `crt_field_${safeEntity}_${field}`;
-    const lockCheckbox = `
-            <label class="checkbox_label crt_lock_label" title="Lock: protects this field from silent overwrite. A later proposed change is queued as a conflict instead of applied.">
-                <input type="checkbox" class="crt_lock_toggle"
-                    data-entity="${safeEntity}" data-field="${escapeHtml(field)}"
-                    ${locked ? 'checked' : ''} />
-                lock
-            </label>`;
-
-    if (field === 'sex') {
-        const optionsHtml = SEX_OPTIONS.map(opt => {
-            const label = opt === '' ? '(unset)' : opt.charAt(0).toUpperCase() + opt.slice(1);
-            const selected = (value || '') === opt ? ' selected' : '';
-            return `<option value="${opt}"${selected}>${label}</option>`;
-        }).join('');
-        return `
-        <div class="crt_field_row">
-            <label for="${inputId}">${escapeHtml(field)}</label>
-            <select id="${inputId}" class="text_pole crt_field_input"
-                data-entity="${safeEntity}" data-field="${escapeHtml(field)}">${optionsHtml}</select>${lockCheckbox}
-        </div>`;
-    }
-
-    if (UNIT_FIELDS[field]) {
-        const unit = UNIT_FIELDS[field];
-        const numericOnly = extractNumber(value) ?? '';
-        return `
-        <div class="crt_field_row">
-            <label for="${inputId}">${escapeHtml(field)}</label>
-            <div class="crt_unit_input_wrap">
-                <input type="text" inputmode="decimal" id="${inputId}" class="text_pole crt_field_input crt_unit_input"
-                    data-entity="${safeEntity}" data-field="${escapeHtml(field)}"
-                    value="${escapeHtml(numericOnly)}" placeholder="e.g. 175" />
-                <span class="crt_unit_suffix">${unit}</span>
-            </div>${lockCheckbox}
-        </div>`;
-    }
-
-    const displayValue = Array.isArray(value) ? value.join('; ') : (value ?? '');
-    return `
-        <div class="crt_field_row">
-            <label for="${inputId}">${escapeHtml(field)}</label>
-            <input type="text" id="${inputId}" class="text_pole crt_field_input"
-                data-entity="${safeEntity}" data-field="${escapeHtml(field)}"
-                value="${escapeHtml(displayValue)}" />${lockCheckbox}
-        </div>`;
-}
-
-function conflictRowHtml(conflict) {
-    const oldDisplay = Array.isArray(conflict.oldValue) ? conflict.oldValue.join('; ') : conflict.oldValue;
-    const newDisplay = Array.isArray(conflict.newValue) ? conflict.newValue.join('; ') : conflict.newValue;
-    return `
-        <div class="crt_conflict_row" data-id="${escapeHtml(conflict.id)}">
-            <strong>${escapeHtml(conflict.entity)}.${escapeHtml(conflict.field)}</strong> is locked at
-            "${escapeHtml(oldDisplay)}" — extraction proposed "${escapeHtml(newDisplay)}".
-            <button class="menu_button crt_conflict_accept" data-id="${escapeHtml(conflict.id)}">Accept new value</button>
-            <button class="menu_button crt_conflict_reject" data-id="${escapeHtml(conflict.id)}">Keep locked value</button>
-        </div>`;
-}
-
-function relationshipRowHtml(rel) {
-    const safeId = escapeHtml(rel.id);
-    const labelInput = rel.type === 'other'
-        ? `<input type="text" class="text_pole crt_relationship_label_input" data-id="${safeId}" value="${escapeHtml(rel.label || '')}" placeholder="e.g. is mentor to" />`
-        : '';
-    return `
-        <div class="crt_relationship_row" data-id="${safeId}">
-            <div class="crt_relationship_sentence">${escapeHtml(relationshipSentence(rel))}</div>
-            ${labelInput}
-            <label class="checkbox_label crt_lock_label" title="Lock: protects this fact. A later proposal that contradicts it (a new edge, or a changed label) is queued below for you to accept/reject instead of applied silently.">
-                <input type="checkbox" class="crt_relationship_lock" data-id="${safeId}" ${rel.locked ? 'checked' : ''} />
-                lock
-            </label>
-            <button class="menu_button crt_relationship_delete" data-id="${safeId}">Delete</button>
-        </div>`;
-}
-
-function buildRelationshipListHtml(registry) {
-    if (registry.relationships.length === 0) {
-        return '<div class="crt_empty">No relationships tracked yet.</div>';
-    }
-    return registry.relationships.map(relationshipRowHtml).join('');
-}
-
-// Populates the two name dropdowns in an "Add relationship" row from
-// currently tracked characters — a dropdown can't typo or mis-case a name
-// the way free text could, so this replaces what used to be manual entry
-// plus a forgiving lookup. Preserves the current selection across a refresh
-// where possible. Manual adds are always type "other" (see
-// relationshipsBodyHtml), so there's no parent/child-specific labeling here.
-function populateRelationshipNameSelects($row, registry) {
-    const label1 = 'First person';
-    const label2 = 'Second person';
-    const names = Object.keys(registry.entities).sort();
-
-    const optionsHtml = (placeholderLabel) => [
-        `<option value="" disabled>${escapeHtml(placeholderLabel)}</option>`,
-        ...names.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`),
+export function diceCard(t) {
+    const player = t.rollSource === 'user';
+    const raw = t.dc + t.dcMod + (t.lvlMod || 0);
+    const need = t.need ?? raw; // entries logged before 0.9 have no stored target
+    const cls = TIER_CLS[t.tier] || 'f';
+    const nat = t.roll === 20 ? ' Natural 20: always a critical success.' : t.roll === 1 ? ' Natural 1: always a critical failure.' : '';
+    const how = t.delta > 0 ? `beat the target by ${t.delta}` : t.delta === 0 ? 'met the target exactly' : `${-t.delta} short of the target`;
+    const calc = [
+        cbox('roll', player ? 'Your d20' : 'NPC d20', t.roll), cop('+'),
+        cbox(`bonus ${t.mods > 0 ? 'pos' : t.mods < 0 ? 'neg' : ''}`, 'Bonuses', sg(t.mods)), cop('−'),
+        cbox('need', 'Target', need, t.lvl?.auto ? 'automatic' : need !== raw ? `${raw} → ${need}` : (t.dcMod || t.lvlMod) ? `${t.dc} ${sg(t.dcMod + (t.lvlMod || 0))}` : 'no shift'), cop('='),
+        cbox(`margin ${cls}`, 'Margin', sg(t.delta)),
     ].join('');
-
-    const $sel1 = $row.find('.crt_add_relationship_name1');
-    const $sel2 = $row.find('.crt_add_relationship_name2');
-    const prev1 = $sel1.val();
-    const prev2 = $sel2.val();
-
-    $sel1.html(optionsHtml(label1));
-    $sel2.html(optionsHtml(label2));
-
-    $sel1.val(names.includes(prev1) ? prev1 : '');
-    $sel2.val(names.includes(prev2) ? prev2 : '');
+    const zones = SCALE.map(([c, w]) => `<span class="z ${c}" style="width:${w}%"></span>`).join('');
+    const labels = SCALE.map(([, w, n]) => `<span style="width:${w}%">${n}</span>`).join('');
+    const result = t.used === false
+        ? `<div class="ff5vst_result unused">Not attempted in the reply, so this roll was not used <span class="ff5vst_muted">(it would have been ${esc(t.tier)})</span></div>`
+        : `<div class="ff5vst_result ${cls}"><b>${esc(t.tier)}</b> — ${how}.${nat}${t.mismatch ? ` <span class="ff5vst_warn">⚠ the story contradicts this result</span><div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_rmroll" data-rm="${esc(rollId(t))}" title="Delete this roll from the log. The story text is not changed.">🗑 Remove this roll</button></div>` : ''}</div>`;
+    return `<div class="ff5vst_task${t.used === false ? ' ff5vst_dim' : ''}"><div class="ff5vst_thead"><b>${esc(t.actor)}</b> — ${esc(t.action)} <span class="ff5vst_muted">t${t.turn}</span></div>`
+        + `<div class="ff5vst_calc">${calc}</div>`
+        + `<div class="ff5vst_scale"><div class="ff5vst_zones">${zones}<i class="ff5vst_mark" style="left:${scalePct(t.delta)}%"></i></div><div class="ff5vst_zlabels">${labels}</div></div>`
+        + `${result}<ul class="ff5vst_why">${whyItems(t)}</ul></div>`;
 }
 
-function relationshipConflictRowHtml(conflict) {
-    return `
-        <div class="crt_conflict_row" data-id="${escapeHtml(conflict.id)}">
-            Locked relationship: "${escapeHtml(conflict.oldSentence)}" — extraction proposed instead:
-            "${escapeHtml(conflict.newSentence)}".
-            <button class="menu_button crt_relationship_conflict_accept" data-id="${escapeHtml(conflict.id)}">Accept new</button>
-            <button class="menu_button crt_relationship_conflict_reject" data-id="${escapeHtml(conflict.id)}">Keep existing</button>
-        </div>`;
+/** The rules plus the player's CURRENT modifiers, so every possible number can be traced. */
+function dndLegend(s) {
+    const diff = Object.entries(DIFFICULTY_DC).map(([k, v]) => `${k} ${v}`).join(' · ');
+    const steps = [...BOND_DC.high].reverse().map(([m, v]) => `≥\u00a0${sg(m)}: ${sg(v)}`).concat([...BOND_DC.low].reverse().map(([m, v]) => `≤\u00a0${sg(m)}: ${sg(v)}`)).join(' · ');
+    const shifts = Object.values(s.bonds).map((b) => `${esc(b.name)} (bond ${sg(b.bond)}): ${dcModForBond(b.bond) ? `${sg(dcModForBond(b.bond))} target` : 'no shift'}`).join('; ') || 'no NPC bonds yet';
+    const inv = s.inventory;
+    const areas = [...new Set([...inv.titles, ...inv.skills, ...inv.status].map((e) => norm(e.domain) || 'any'))];
+    const mine = areas.map((d) => ({ d, src: modBreakdown(s, d) })).filter((x) => x.src.length)
+        .map((x) => `${esc(x.d)} ${sg(appliedMods(x.src))} (${x.src.map((e) => `${esc(e.name)} ${sg(e.mod)}`).join(', ')})`).join('; ') || 'none';
+    return `<details class="ff5vst_hist"><summary>How rolls are calculated</summary><div class="ff5vst_legend">`
+        + `<b>Margin = d20 + your bonuses − target.</b> Target = difficulty + NPC bond shift, always kept between ${TARGET_MIN} and ${TARGET_MAX}. A margin of 0 or more succeeds.<br>`
+        + `<b>Difficulty</b> (rated by the judge before the roll): ${diff}.<br>`
+        + `<b>NPC bond shift</b> (only when you act on an NPC; a lower target is easier) — ${steps}.<br>`
+        + `<b>Level matchup</b> (combat rolls, when the level system is on): the target shifts by the level gap (−6…+6), eased by up to 3 allies who can help and hardened when foes outnumber your side. A foe more than 50% below the actor's level means an automatic win for your side; a foe never gets an automatic win and gets at most −3 from a level gap.<br>`
+        + `<b>Your bonuses</b>: titles, skills and statuses that match the task's area (social, combat…). Buffs add up to at most +2, debuffs to at most −2.<br>`
+        + `<b>Outcome</b>: margin ≥ +8 or natural 20 = critical success · 0 to +7 success · −1 to −3 near miss · −4 to −7 failure · ≤ −8 or natural 1 = critical failure.<br>`
+        + `<b>Right now</b> — NPC shifts: ${shifts}. Your bonuses: ${mine}.</div></details>`;
 }
 
-function buildRelationshipConflictListHtml(registry) {
-    if (registry.pendingRelationshipConflicts.length === 0) return '';
-    const rows = registry.pendingRelationshipConflicts.map(relationshipConflictRowHtml).join('');
-    return `<h4 class="crt_conflict_heading">⚠ Pending relationship conflicts (${registry.pendingRelationshipConflicts.length})</h4>${rows}`;
+function dndBody(s, ed) {
+    const rows = ed ? s.dndLog.slice(-15).reverse() : s.dndLog.filter((t) => t.turn === s.turn && t.used !== false);
+    const bad = s.dndLog.filter((e) => e.mismatch).length;
+    const bulk = ed && bad ? `<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_rmall" title="Delete every roll the story contradicted. The story text is not changed.">🗑 Remove all ${bad} contradicting roll${bad === 1 ? '' : 's'}</button></div>` : '';
+    return bulk + (rows.map(diceCard).join('') || NONE) + (ed ? dndLegend(s) : '');
 }
 
-function keyFactsBlockHtml(name, entity) {
-    const safeName = escapeHtml(name);
-    const facts = entity.fields.key_facts || [];
-    const rows = facts.map((fact, i) => `
-        <div class="crt_key_fact_row" data-entity="${safeName}" data-index="${i}">
-            <span class="crt_key_fact_text">${escapeHtml(fact)}</span>
-            <button class="menu_button crt_key_fact_delete" data-entity="${safeName}" data-index="${i}">Delete</button>
-        </div>`).join('');
-
-    return `
-        <div class="crt_field_group">
-            <em>Key facts</em>
-            <div class="crt_hint">Append-only — extraction can only add a new fact here, never rewrite or drop an existing one (that was the actual cause of established facts occasionally getting lost or contradicted). Remove one manually if it's no longer true. Capped at ${MAX_KEY_FACTS}; oldest drops off first.</div>
-            ${rows || '<div class="crt_empty">None yet.</div>'}
-            <div class="crt_add_key_fact_row">
-                <input type="text" class="text_pole crt_add_key_fact_input" data-entity="${safeName}" placeholder="e.g. distrusts merchants after being cheated in Highwater" />
-                <button class="menu_button crt_add_key_fact_btn" data-entity="${safeName}">Add</button>
-            </div>
-        </div>`;
+function physicsBody(s, ed) {
+    const p = s.physics;
+    const btn = ed ? `<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="phys-set">${p.updatedTurn ? '✎ Edit scene' : '＋ Describe scene'}</button></div>` : '';
+    if (!p.updatedTurn) return NONE + btn;
+    const age = s.turn - p.updatedTurn;
+    const fresh = age <= 5 && p.loc === s.location;
+    return line('Env', esc(p.env) || '—') + line('Physics', esc(p.physics) || '—')
+        + (ed ? `<div class="ff5vst_muted">${fresh ? `stale in ${6 - age} turn(s)` : 'stale — not injected'}${s.location ? ` · ${esc(s.location)}` : ''}</div>${btn}` : '');
 }
 
-function criticalFactsBlockHtml(name, entity) {
-    const safeName = escapeHtml(name);
-    const facts = entity.criticalFacts || [];
-    const rows = facts.map((fact, i) => `
-        <div class="crt_critical_fact_row" data-entity="${safeName}" data-index="${i}">
-            <span class="crt_critical_fact_text">${escapeHtml(fact)}</span>
-            <button class="menu_button crt_critical_fact_delete" data-entity="${safeName}" data-index="${i}">Delete</button>
-        </div>`).join('');
+/**
+ * Section registry. `fp` returns a value that changes if and only if the section's content changes;
+ * the engine compares it before / after every commit to stamp `state.touched[id]` with the turn number.
+ */
+const omitTurn = ({ turn, ...rest }) => rest; // eslint-disable-line no-unused-vars
+const SECTIONS = [
+    { id: 'agendas', mod: 'agendas', color: 'teal', title: '👤 NPC Agendas / Locations', fp: (s) => [s.agendas, s.npcLocations, s.npcInfo], badge: (s) => String(Object.keys(s.agendas).length), body: agendasBody },
+    { id: 'factions', mod: 'factions', color: 'teal', title: '🏳️ Factions', fp: (s) => Object.values(s.factions).map(omitTurn), badge: (s) => String(Object.keys(s.factions).length), body: factionsBody },
+    { id: 'bonds', mod: 'bonds', color: 'teal', title: '💚 Bonds', fp: (s) => Object.values(s.bonds).map((b) => [b.name, b.bond, b.sparks, b.grudge, b.locked]), badge: (s) => String(Object.keys(s.bonds).length), body: bondsBody },
+    { id: 'quests', mod: 'quests', color: 'purple', title: '📜 Quests', fp: (s) => s.quests.map(omitTurn), badge: (s) => String(s.quests.length), body: questsBody },
+    { id: 'levels', mod: 'levels', color: 'gold', title: '⚔️ Levels', fp: (s) => (s.levels?.player ? [s.levels.player.level, s.levels.player.xp, Object.values(s.levels.foes || {}).map((f) => [f.name, f.level, f.defeated, f.live]), Object.values(s.levels.party || {}).map((m) => [m.name, m.level, m.xp])] : null), badge: (s) => (s.levels?.player ? `Lv ${s.levels.player.level}` : ''), body: levelsBody },
+    { id: 'inv', mod: 'inventory', color: 'purple', title: '🎒 Inv & Skills', fp: (s) => s.inventory, badge: (s) => String(s.inventory.items.length), body: invBody },
+    { id: 'thoughts', mod: 'thoughts', color: 'purple', title: '🧠 Internal Thoughts', fp: (s) => s.thoughts.slice(-1), badge: (s) => String(s.thoughts.length), body: thoughtsBody },
+    { id: 'notebook', mod: 'notebook', color: 'purple', title: "📓 GM's Notebook", fp: (s) => s.gmNotebook.map((e) => [e.tag, e.text]), badge: (s) => `${s.gmNotebook.length}/20`, body: notebookBody },
+    { id: 'dnd', mod: 'dnd', color: 'orange', title: '🎲 DnD Task Sim', fp: (s) => { const u = s.dndLog.filter((e) => e.used !== false); return [u.length, u.slice(-1)]; }, badge: (s) => String(s.dndLog.filter((e) => e.used !== false).length), body: dndBody },
+    { id: 'physics', mod: 'physics', color: 'orange', title: '🌌 Physics, Engine & World', fp: (s) => [s.physics.env, s.physics.physics], badge: () => '', body: physicsBody },
+];
 
-    return `
-        <div class="crt_field_group crt_critical_facts_group">
-            <em>Critical constraints (manual, never touched by extraction)</em>
-            <div class="crt_hint">Injected as an explicit "MUST NOT be contradicted" rule, at a closer/stronger position than the rest of this character's data — for hard physical or behavioral limits the model keeps ignoring otherwise (e.g. a giant sleeping in a normal bed). Keep each entry short and concrete.</div>
-            ${rows || '<div class="crt_empty">None yet.</div>'}
-            <div class="crt_add_critical_fact_row">
-                <input type="text" class="text_pole crt_add_critical_fact_input" data-entity="${safeName}" placeholder="e.g. cannot fit inside buildings, doorways, or furniture — he is 50m tall" />
-                <button class="menu_button crt_add_critical_fact_btn" data-entity="${safeName}">Add</button>
-            </div>
-        </div>`;
+const fingerprints = (s) => Object.fromEntries(SECTIONS.map((d) => [d.id, JSON.stringify(d.fp(s))]));
+
+/** Stamp every section whose content differs from `before` with the current turn. */
+function markTouched(s, before) {
+    const after = fingerprints(s);
+    s.touched ??= {};
+    for (const id of Object.keys(after)) if (after[id] !== before[id]) s.touched[id] = s.turn;
 }
 
-function entitySummaryLine(entity, relCount) {
-    const f = entity.fields;
-    const bits = [f.sex, f.age ? `${f.age}y` : null, f.height || null].filter(Boolean);
-    const counts = [];
-    if (relCount > 0) counts.push(`${relCount} relationship${relCount === 1 ? '' : 's'}`);
-    const factCount = (entity.criticalFacts || []).length;
-    if (factCount > 0) counts.push(`${factCount} constraint${factCount === 1 ? '' : 's'}`);
-    const parts = [...bits, ...counts];
-    return parts.length ? escapeHtml(parts.join(' · ')) : '<span class="crt_entity_summary_empty">no details yet</span>';
+const changedSections = (s) => SECTIONS.filter((d) => modulesOf(s)[d.mod] && s.touched?.[d.id] === s.turn);
+
+function eventsSection(s, editable) {
+    if (!uiCfg().events) return '';
+    const lc = s.lastCommit;
+    if (!lc) return '';
+    const notes = lc.notes || [];
+    if (!editable && !lc.events.length && !lc.rejected.length && !notes.length) return '';
+    const ev = lc.events.map((e) => `<li>${esc(e)}</li>`).join('') || '<li class="ff5vst_muted">no state changes</li>';
+    const rj = lc.rejected.map((e) => `<li style="color:#f38ba8">${esc(e)}</li>`).join('');
+    const nt = notes.map((e) => `<li style="color:#f9e2af">${esc(e)}</li>`).join('');
+    const badge = lc.rejected.length ? `${lc.rejected.length} rejected` : (notes.length ? 'notes' : '');
+    return sec('events', 'blue', '🧾 This turn', badge, `<ul class="ff5vst_list">${ev}${rj}${nt}</ul>`, { editable, turn: editable ? lc.turn : undefined });
 }
 
-function entityBlockHtml(name, entity, relCount) {
-    const safeName = escapeHtml(name);
-    const isCollapsed = !expandedEntityNames.has(name);
-    const identityRows = IDENTITY_FIELDS
-        .map(f => fieldRowHtml(name, f, entity.fields[f], !!entity.locks[f]))
-        .join('');
-    const stateRows = STATE_FIELDS
-        .map(f => fieldRowHtml(name, f, entity.fields[f], !!entity.locks[f]))
-        .join('');
-
-    // Compact header badges — icon-only, and only rendered for the
-    // NON-default state, so an ordinary character (included, not
-    // extraction-excluded) adds nothing to the header at all. Shown whether
-    // the card is collapsed or expanded, so moving the actual toggles below
-    // (out of the header) never hides an exceptional state from a glance.
-    const badges = [];
-    if (entity.included === false) {
-        badges.push('<span class="crt_entity_status_badge fa-solid fa-eye-slash" title="Not included in context injection"></span>');
+/** editable = floating panel (every section, with its last-updated turn). Otherwise = per-message view (changed sections only). */
+export function sectionsHtml(s, editable, { onlyEvents = false } = {}) {
+    const you = getContext().name1 || 'You';
+    const out = [eventsSection(s, editable)];
+    for (const d of (onlyEvents ? [] : SECTIONS)) {
+        if (!modulesOf(s)[d.mod]) continue;
+        const t = s.touched?.[d.id] || 0;
+        if (!editable && t !== s.turn) continue;
+        out.push(sec(d.id, d.color, d.title, d.badge(s), d.body(s, editable, you), { editable, turn: editable ? t : undefined }));
     }
-    if (entity.excludeFromExtraction) {
-        badges.push('<span class="crt_entity_status_badge fa-solid fa-ban" title="Excluded from extraction"></span>');
-    }
-    const badgesHtml = badges.join('');
-
-    // The two toggles used to sit as full checkbox+label controls directly
-    // in the (unwrapped, single-line) header row alongside the name — fine
-    // at settings-drawer width, but on anything narrower (the floating
-    // window resized down, or a phone) they had nowhere to go and
-    // overlapped the name instead of wrapping. Moved into the expanded body
-    // as their own row instead; see badgesHtml above for what replaces them
-    // in the header itself.
-    const togglesRowHtml = `
-            <div class="crt_entity_toggles_row">
-                <label class="checkbox_label">
-                    <input type="checkbox" class="crt_include_toggle" data-entity="${safeName}"
-                        ${entity.included ? 'checked' : ''} />
-                    include in context
-                </label>
-                <label class="checkbox_label" title="Skip this character entirely during extraction — their data won't be shown to or updated by the model. For permanent background characters in a large cast; doesn't affect chat injection, only extraction.">
-                    <input type="checkbox" class="crt_exclude_extraction_toggle" data-entity="${safeName}"
-                        ${entity.excludeFromExtraction ? 'checked' : ''} />
-                    exclude from extraction
-                </label>
-            </div>`;
-
-    const bodyHtml = isCollapsed ? '' : `
-            ${togglesRowHtml}
-            <div class="crt_field_group"><em>Identity</em>${identityRows}</div>
-            <div class="crt_field_group"><em>Story state</em>${stateRows}</div>
-            ${keyFactsBlockHtml(name, entity)}
-            ${criticalFactsBlockHtml(name, entity)}`;
-
-    return `
-        <div class="crt_entity_block${isCollapsed ? ' crt_collapsed' : ''}" data-entity="${safeName}">
-            <div class="crt_entity_header">
-                <div class="crt_entity_toggle_zone" title="${isCollapsed ? 'Expand' : 'Collapse'}">
-                    <span class="crt_entity_collapse_toggle fa-solid ${isCollapsed ? 'fa-chevron-right' : 'fa-chevron-down'}"></span>
-                    <strong>${safeName}</strong>${badgesHtml}
-                    ${isCollapsed ? `<span class="crt_entity_summary">${entitySummaryLine(entity, relCount)}</span>` : ''}
-                </div>
-                <button class="menu_button crt_delete_entity" data-entity="${safeName}">Delete</button>
-            </div>${bodyHtml}
-        </div>`;
+    return out.join('');
 }
 
-function relationshipCountsByEntity(registry) {
-    const counts = {};
-    for (const rel of registry.relationships) {
-        for (const p of relationshipParticipants(rel)) {
-            counts[p] = (counts[p] || 0) + 1;
-        }
-    }
-    return counts;
+/** Per-message block. Returns '' when this turn changed nothing and there is nothing to warn about. */
+export function messageHtml(snap, idx) {
+    const s = snap.s;
+    const lc = s.lastCommit || {};
+    const changed = changedSections(s);
+    const bad = lc.extract && lc.extract !== 'ok';
+    const mode = uiCfg().msgBlock; // always | problems | never
+    if (mode === 'never') return '';
+    if (mode === 'problems' ? !(bad || lc.rejected?.length || (lc.notes || []).length) : (!changed.length && !bad && !(lc.notes || []).length)) return '';
+    const rj = lc.rejected?.length;
+    const retry = `<div class="ff5vst_ctrls" style="padding:4px 8px"><button class="ff5vst_btn_s ff5vst_retry" data-i="${idx}" title="Re-run the separate extraction call for this message">↻ Run extractor</button>${bad ? `<span class="ff5vst_warn">⚠ ${esc(lc.extract)}</span>` : ''}</div>`;
+    return `<div class="ff5vst_msgwrap"><details class="ff5vst_master"><summary>🎬 INTERNAL STATES (Turn: ${s.turn}) · ${mode === 'problems' ? 'problems' : `${changed.length} changed`}${rj ? ` · ${rj} rejected` : ''}${bad ? ' · ⚠' : ''}</summary>${retry}${sectionsHtml(s, false, { onlyEvents: mode === 'problems' })}</details></div>`;
 }
 
-function buildEntityListHtml(registry) {
-    const names = Object.keys(registry.entities).sort();
-    if (names.length === 0) {
-        return '<div class="crt_empty">No characters tracked yet. Send some messages or hit Rescan.</div>';
+function decorateMessage(id) {
+    if (!$) return;
+    const cfg = getSettings();
+    const $mes = $(`#chat .mes[mesid="${id}"]`);
+    if (!$mes.length) return;
+    $mes.find('.ff5vst_msgwrap').remove();
+    if (!cfg.enabled || !cfg.perMessageUi) return;
+    if (msgStatus.get(id) === 'pending') {
+        $mes.find('.mes_text').first().after('<div class="ff5vst_msgwrap"><div class="ff5vst_pending">⏳ Verifying state — the extractor is filling the template…</div></div>');
+        return;
     }
-    const relCounts = relationshipCountsByEntity(registry);
-    const rows = names.map(name => entityBlockHtml(name, registry.entities[name], relCounts[name] || 0)).join('');
-    const bulkControls = names.length > 1
-        ? `<div class="crt_bulk_collapse_row">
-               <a href="#" class="crt_expand_all_btn">Expand all</a> · <a href="#" class="crt_collapse_all_btn">Collapse all</a>
-           </div>`
-        : '';
-    return bulkControls + rows;
+    const snap = getState().snapshots[id];
+    const html = snap ? messageHtml(snap, id) : '';
+    if (html) $mes.find('.mes_text').first().after(html);
 }
 
-function buildConflictListHtml(registry) {
-    if (registry.pendingConflicts.length === 0) return '';
-    const rows = registry.pendingConflicts.map(conflictRowHtml).join('');
-    return `<h4 class="crt_conflict_heading">⚠ Pending conflicts on locked fields (${registry.pendingConflicts.length})</h4>${rows}`;
-}
-
-function renderEntityList() {
-    const registry = getRegistry();
-    const active = document.activeElement;
-    const isEditingField = active && (
-        active.classList.contains('crt_field_input') || active.classList.contains('crt_add_entity_input') ||
-        active.classList.contains('crt_add_critical_fact_input') || active.classList.contains('crt_add_key_fact_input')
-    );
-    const isEditingRelationship = active && (
-        active.classList.contains('crt_relationship_label_input') ||
-        active.classList.contains('crt_add_relationship_name1') ||
-        active.classList.contains('crt_add_relationship_name2') ||
-        active.classList.contains('crt_add_relationship_label')
-    );
-
-    // Don't nuke an input the user is actively typing in — a background
-    // auto-extraction pass finishing mid-edit shouldn't wipe their keystrokes.
-    // The conflict lists are unrelated DOM, so they're always safe to refresh.
-    $('.crt_conflict_list_target').html(buildConflictListHtml(registry));
-    if (!isEditingField) {
-        $('.crt_entity_list_target').html(buildEntityListHtml(registry));
-    }
-
-    $('.crt_relationship_conflict_list_target').html(buildRelationshipConflictListHtml(registry));
-    if (!isEditingRelationship) {
-        $('.crt_relationship_list_target').html(buildRelationshipListHtml(registry));
-    }
-    $('.crt_add_relationship_row').each(function () {
-        populateRelationshipNameSelects($(this), registry);
+function decorateAll() {
+    if (!$) return;
+    $('#chat .ff5vst_msgwrap').remove();
+    if (!getSettings().enabled) return;
+    $('#chat .mes').each(function () {
+        const id = Number($(this).attr('mesid'));
+        if (!Number.isNaN(id)) decorateMessage(id);
     });
-
-    const characterCount = Object.keys(registry.entities).length;
-    $('.crt_badge_character_count').text(characterCount ? `(${characterCount})` : '');
-    $('.crt_badge_conflict_flag').text(registry.pendingConflicts.length ? `⚠ ${registry.pendingConflicts.length}` : '')
-        .toggle(registry.pendingConflicts.length > 0);
-
-    $('.crt_badge_relationship_count').text(registry.relationships.length ? `(${registry.relationships.length})` : '');
-    $('.crt_badge_relationship_conflict_flag').text(registry.pendingRelationshipConflicts.length ? `⚠ ${registry.pendingRelationshipConflicts.length}` : '')
-        .toggle(registry.pendingRelationshipConflicts.length > 0);
-
-    renderWorldNotes(registry);
 }
 
-function renderWorldNotes(registry) {
-    const notes = (registry || getRegistry()).worldNotes || { text: '', locked: false };
-    const active = document.activeElement;
-    // Settings-drawer and floating-window textareas are two separate elements
-    // syncing the same underlying value — update each independently, skipping
-    // only the one currently focused so in-progress typing isn't clobbered.
-    $('.crt_world_notes_input').each(function () {
-        if (this === active) return;
-        if ($(this).val() !== notes.text) $(this).val(notes.text);
-        $(this).prop('readonly', !!notes.locked);
-    });
-    $('.crt_world_notes_lock').prop('checked', !!notes.locked);
+/* ------------------------------------------------------------------ */
+/* Floating panel                                                      */
+/* ------------------------------------------------------------------ */
+
+export function statusText(s) {
+    return `Turn ${s.turn} · rejected ${s.proposalsRejected} · ${s.lastCommit ? s.lastCommit.events.length : 0} event(s) last turn${pendingJobs ? ` · ⏳ ${pendingJobs} extracting` : ''}${s.lastCommit?.extract && s.lastCommit.extract !== 'ok' ? ` · ⚠ extraction ${s.lastCommit.extract}` : ''}${s.location ? ' · ' + s.location : ''}`;
 }
 
-// ---------------------------------------------------------------------------
-// UI — event handling (delegated from document so it covers both mounted
-// panel instances without double-binding)
-// ---------------------------------------------------------------------------
+function renderPanelStatus() {
+    if (!$) return;
+    const $p = $('#ff5vst_panel');
+    if ($p.length && $p.hasClass('open')) $p.find('.ff5vst_status').text(statusText(getState()));
+}
 
-function bindEntityListEvents() {
-    const $doc = $(document);
+function debugHtml() {
+    const blk = (label, text) => `<details class="ff5vst_hist"><summary>${label}</summary><pre class="ff5vst_pre">${esc(cut(text, 9000))}</pre></details>`;
+    const one = (title, d, what) => (d.when == null
+        ? `<div class="ff5vst_muted">${title}: nothing yet.</div>`
+        : `<div class="ff5vst_muted"><b>${title}</b> · ${what} · ${esc(d.when)} · attempt(s): ${d.attempts}${d.error ? ` · <span style="color:#f38ba8">${esc(d.error)}</span>` : ''}</div>${blk('raw response', d.raw || '(empty)')}${blk('prompt sent', d.user)}`);
+    const iv = ivInfo.when
+        ? `<div class="ff5vst_muted"><b>Interceptor</b> · last call ${esc(ivInfo.when)} · type: ${esc(ivInfo.type)}${ivInfo.note ? ` · <span style="color:#f9e2af">${esc(ivInfo.note)}</span>` : ''}</div>`
+        : '<div class="ff5vst_muted"><b>Interceptor</b>: never called since SillyTavern loaded (is "generate_interceptor" in manifest.json, and was the page reloaded?)</div>';
+    return iv + one('Extractor', debugInfo, `message #${debugInfo.idx}`) + one('Pre-flight', pfDebug, 'player action');
+}
 
-    $doc.on('change', '.crt_field_input', function () {
-        const $el = $(this);
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, $el.data('entity'));
-        const field = $el.data('field');
-        const value = $el.val();
-        const wasEmpty = entity.fields[field] === undefined || entity.fields[field] === '';
+/* ------------------------------------------------------------------ */
+/* Modules tab: grouped cards with switches, presets, bulk buttons      */
+/* ------------------------------------------------------------------ */
+/*
+ * Every dropdown in the panel except "Modules" and "Extractor debug" can be turned off here:
+ *  - the module sections (per chat),
+ *  - "This turn" (a display preference, global),
+ *  - the dice section (the Dice system is a GLOBAL setting, the same as the checkbox in the extension drawer),
+ *  - the "Internal states" block under each reply (Always / Only problems / Never, global).
+ * An off module is not tracked, not asked of the extractor, not told to the narrator, and its dropdown disappears.
+ */
+export const MODULE_GROUPS = ['Story', 'Character', 'World'];
+export const MODULE_INFO = {
+    bonds: { icon: '💚', name: 'Bonds', group: 'Story', desc: 'How close each character is to you (bond, sparks, grudge). Shifts the target of dice rolls against them.' },
+    agendas: { icon: '👤', name: 'NPC agendas & locations', group: 'Story', desc: 'What each NPC is trying to do next, and where they are.' },
+    factions: { icon: '🏳️', name: 'Factions', group: 'Story', desc: 'Your standing with groups and organisations.' },
+    quests: { icon: '📜', name: 'Quests', group: 'Story', desc: 'The quest log with objectives and progress. Finishing a quest gives no XP by itself.' },
+    thoughts: { icon: '🧠', name: 'Internal thoughts', group: 'Story', desc: 'What characters privately think, kept for the narrator.' },
+    notebook: { icon: '📓', name: "GM's notebook", group: 'Story', desc: 'Short notes the narrator re-reads every turn: rules, promises, secrets.' },
+    inventory: { icon: '🎒', name: 'Inventory & skills', group: 'Character', desc: 'Items, titles, skills and statuses. Buffs and penalties adjust dice rolls (at most ±2).' },
+    levels: { icon: '⚔️', name: 'RPG levels', group: 'Character', desc: 'Levels, XP, party and foe strength. Fights use the level gap in dice rolls.' },
+    physics: { icon: '🌌', name: 'Physics, engine & world', group: 'World', desc: 'The scene environment and the physical rules of the setting.' },
+    dnd: { icon: '🎲', name: 'Dice system', group: 'World', desc: 'A judge lists the checks a reply needs and real dice decide them, with outcomes told to the narrator.', global: true },
+};
 
-        if (UNIT_FIELDS[field]) {
-            const normalized = normalizeMeasurement(value, UNIT_FIELDS[field]);
-            if (value.trim() && !normalized) {
-                setStatus(`"${field}" needs a number (e.g. 175) — not saved.`, 'error');
-                $el.val(extractNumber(entity.fields[field]) ?? '');
-                return;
+/** Presets set the per-chat modules only. They never touch the Dice system or the display preferences. */
+export const MODULE_PRESETS = {
+    story: { label: 'Roleplay', on: ['bonds', 'agendas', 'factions', 'quests', 'thoughts', 'notebook', 'inventory'] },
+    rpg: { label: 'RPG game', on: ['bonds', 'agendas', 'factions', 'quests', 'notebook', 'inventory', 'levels'] },
+    minimal: { label: 'Minimal', on: ['bonds', 'inventory'] },
+};
+export const presetModules = (name) => Object.fromEntries(PANEL_MODULES.map((m) => [m, !!MODULE_PRESETS[name]?.on.includes(m)]));
+export const allModules = (on) => Object.fromEntries(PANEL_MODULES.map((m) => [m, !!on]));
+/** The preset the current modules equal exactly, or null. */
+export const matchingPreset = (modules) => Object.keys(MODULE_PRESETS).find((n) => PANEL_MODULES.every((m) => isOn(modules, m) === MODULE_PRESETS[n].on.includes(m))) || null;
+
+export const MSG_BLOCK_MODES = [['always', 'Always'], ['problems', 'Only problems'], ['never', 'Never']];
+/** Global display preferences. events: show the "This turn" dropdown. msgBlock: the "Internal states" block under each reply. */
+export function uiCfg() {
+    const u = getSettings().ui || {};
+    return { events: u.events !== false, msgBlock: MSG_BLOCK_MODES.some(([v]) => v === u.msgBlock) ? u.msgBlock : 'always' };
+}
+export function setUi(patch) {
+    getSettings().ui = { ...uiCfg(), ...patch }; // a new object each time: never mutates the shared defaults
+    saveSettingsDebounced();
+}
+
+/** How many of the switchable dropdowns are on (per-chat modules + Dice system + "This turn"), and how many exist. */
+export function modulesCount(s) {
+    const mods = s.settings?.modules || {};
+    const ids = [...PANEL_MODULES, 'dnd'];
+    const count = ids.filter((m) => (m === 'dnd' ? diceOn() : isOn(mods, m))).length + (uiCfg().events ? 1 : 0);
+    return { count, all: ids.length + 1 };
+}
+
+export function modulesHtml(s) {
+    const mods = s.settings?.modules || {};
+    const ui = uiCfg();
+    const dice = diceOn();
+    const on = (m) => (m === 'dnd' ? dice : isOn(mods, m));
+    const ids = [...PANEL_MODULES, 'dnd'];
+    const { count, all } = modulesCount(s);
+    const card = ({ icon, name, desc, checked, attrs, chips = [], note = '' }) => `<label class="ff5vst_mcard${checked ? ' on' : ''}"><span class="ff5vst_micon">${icon}</span><span class="ff5vst_mtext"><b>${esc(name)}</b><span class="ff5vst_muted">${esc(desc)}</span>${chips.length ? `<span class="ff5vst_mchips">${chips.map((c) => `<i>${esc(c)}</i>`).join('')}</span>` : ''}${note ? `<span class="ff5vst_mnote">${esc(note)}</span>` : ''}</span><span class="ff5vst_switch"><input type="checkbox" ${attrs}${checked ? ' checked' : ''}><span class="ff5vst_slider"></span></span></label>`;
+    const modCard = (m) => {
+        const i = MODULE_INFO[m];
+        const chips = [];
+        let note = '';
+        if (i.global) chips.push('all chats');
+        if (OPT_IN.includes(m)) chips.push('off by default');
+        if (m === 'levels' && on('levels') && !dice) note = 'Fights will not use levels in dice rolls while the Dice system is off.';
+        return card({ icon: i.icon, name: i.name, desc: i.desc, checked: on(m), attrs: i.global ? 'data-ui="dice" ' : `data-mod="${m}" `, chips, note });
+    };
+    const preset = matchingPreset(mods);
+    const presets = Object.entries(MODULE_PRESETS).map(([k, p]) => `<button class="ff5vst_seg_b${preset === k ? ' on' : ''}" data-preset="${k}" title="Turns on exactly: ${esc(p.on.map((m) => MODULE_INFO[m].name).join(', '))}">${esc(p.label)}</button>`).join('');
+    const groups = MODULE_GROUPS.map((g) => `<div class="ff5vst_mgroup">${esc(g)}</div>${ids.filter((m) => MODULE_INFO[m].group === g).map(modCard).join('')}`).join('');
+    const msgSeg = MSG_BLOCK_MODES.map(([v, l]) => `<button class="ff5vst_seg_b${ui.msgBlock === v ? ' on' : ''}" data-msgblock="${v}">${l}</button>`).join('');
+    const display = `<div class="ff5vst_mgroup">Display</div>`
+        + card({ icon: '🧾', name: 'This turn', desc: 'What changed last turn, including rejected and noted items.', checked: ui.events, attrs: 'data-ui="events" ', chips: ['all chats'] })
+        + `<div class="ff5vst_mrow"><span class="ff5vst_micon">🎬</span><span class="ff5vst_mtext"><b>Block under each reply</b><span class="ff5vst_muted">The "Internal states" dropdown below chat messages. Extraction problems still show in the status line and in Extractor debug.</span></span><span class="ff5vst_seg" role="group" aria-label="Block under each reply">${msgSeg}</span></div>`;
+    return `<div class="ff5vst_body ff5vst_mods"><div class="ff5vst_mhead"><span><b>${count} of ${all}</b> dropdowns on</span><span class="ff5vst_seg" role="group" aria-label="Presets for this chat">${presets}</span></div>`
+        + `<div class="ff5vst_mhead"><span class="ff5vst_muted">Off = not tracked, not asked of the extractor, not told to the narrator, and the dropdown disappears. Modules and Extractor debug are always available.</span><span><button class="ff5vst_btn_s" data-modall="on">Enable all</button> <button class="ff5vst_btn_s" data-modall="off" title="Turns off every dropdown except Modules and Extractor debug (including the global Dice system)">Disable all</button></span></div>`
+        + groups + display + '</div>';
+}
+
+function renderPanel() {
+    if (!$) return;
+    const $p = $('#ff5vst_panel');
+    if (!$p.length || !$p.hasClass('open')) return;
+    const s = getState();
+    $p.find('.ff5vst_status').text(statusText(s));
+    const mods = modulesHtml(s);
+    $p.find('.ff5vst_content').html(sectionsHtml(s, true) + sec('mods', 'blue', '⚙ Modules', `${modulesCount(s).count}/${modulesCount(s).all}`, mods, { editable: true }) + sec('debug', 'blue', '🔍 Extractor debug', '', debugHtml(), { editable: true }));
+}
+
+export function saveMutation(fn) {
+    const st = getState();
+    const before = fingerprints(st);
+    fn(st);
+    markTouched(st, before);
+    const last = st.lastProcessedMesId;
+    if (last != null && st.snapshots[last]) st.snapshots[last].s = core(st); // manual edits survive rollback
+    putState(st);
+    inject(); renderPanel();
+    if (last != null) decorateMessage(last);
+}
+
+/** Stable identity of a logged roll (legacy entries have no pf key). */
+function rollId(e) { return e.pf || `legacy#${e.turn}#${nk(e.actor)}#${nk(e.action)}`; }
+
+/**
+ * Remove rolls from the live log AND every stored snapshot (so message blocks update too), and remember them in
+ * `dismissed` so a rebuild, replay or swipe-back never logs them again. The story text is never touched.
+ */
+function removeRolls(ids) {
+    const gone = new Set(ids.filter(Boolean));
+    if (!gone.size) return 0;
+    const st = getState();
+    const before = st.dndLog.length;
+    const strip = (s) => {
+        const hit = (s.dndLog || []).filter((e) => gone.has(rollId(e)));
+        if (!hit.length) return;
+        s.dndLog = s.dndLog.filter((e) => !gone.has(rollId(e)));
+        const lc = s.lastCommit;
+        if (lc) {
+            for (const e of hit) {
+                lc.events = (lc.events || []).filter((x) => !x.startsWith(`task: ${e.actor} — ${e.action} → `));
+                lc.notes = (lc.notes || []).filter((x) => !(x.startsWith('Narration vs dice:') && x.includes(`"${e.action}"`)));
             }
-            entity.fields[field] = normalized ?? '';
-        } else {
-            entity.fields[field] = value;
-            // Same auto-lock-on-first-set as extraction — see AUTO_LOCK_FIELDS.
-            if (wasEmpty && value && AUTO_LOCK_FIELDS.includes(field) && getSettings().autoLockIdentityFields) {
-                entity.locks[field] = true;
+        }
+        if (s.touched?.dnd === s.turn && !s.dndLog.some((e) => e.turn === s.turn && e.used !== false)) delete s.touched.dnd;
+    };
+    strip(st);
+    for (const sn of Object.values(st.snapshots)) strip(sn.s);
+    for (const id of gone) st.dismissed[id] = 1;
+    pruneObj(st.dismissed, CACHE_LIMIT * 4);
+    putState(st);
+    inject(); renderPanel(); decorateAll();
+    const n = before - st.dndLog.length;
+    toastr?.success(`Removed ${n} roll${n === 1 ? '' : 's'} from the log`);
+    return n;
+}
+
+let rollButtonsBound = false;
+/** Delegated, so the buttons work in the panel and inside chat messages alike. */
+function bindRollButtons() {
+    if (rollButtonsBound) return;
+    rollButtonsBound = true;
+    document.addEventListener('click', (e) => {
+        const one = e.target.closest?.('.ff5vst_rmroll');
+        const all = e.target.closest?.('.ff5vst_rmall');
+        if (!one && !all) return;
+        e.preventDefault();
+        e.stopPropagation();
+        removeRolls(one ? [one.getAttribute('data-rm') || ''] : getState().dndLog.filter((r) => r.mismatch).map(rollId));
+    });
+}
+
+function lastCommittableIndex() {
+    const chat = getContext().chat || [];
+    for (let i = chat.length - 1; i > 0; i--) if (isCommittable(chat[i], i)) return i;
+    return -1;
+}
+
+function reextract(idx) {
+    if (!Number.isInteger(idx) || idx < 0) { toastr?.info('No AI message to extract from'); return; }
+    queueMessage(idx, { force: true });
+}
+
+/* ------------------------------------------------------------------ */
+/* Edit dialogs: one labelled form for every add / edit action         */
+/* ------------------------------------------------------------------ */
+
+let activeForm = null;
+function closeForm() { activeForm?._off?.(); activeForm?.remove(); activeForm = null; }
+
+/**
+ * Modal form. fields: { id, label, type: text | number | textarea | select, value, hint, placeholder, options: [{value, label}],
+ *   min, max, step, required, readonly, maxlength, rows, list: [suggestions], showIf(values) }.
+ * live(values) -> html shown under the fields (explains the current choice). `intro` and `hint` are trusted html (escape user data).
+ * onSubmit(values) may return a string: it is shown as an error and the dialog stays open. Anything else saves and closes.
+ * Enter saves (not inside a textarea), Esc cancels; clicking outside does NOT close, so typed text is never lost by a misclick.
+ */
+export function openForm({ title, intro = '', fields, submit = 'Save', live, onSubmit }) {
+    closeForm();
+    const uid = `ff5vstf_${Math.random().toString(36).slice(2, 8)}`;
+    const control = (f) => {
+        const id = `${uid}_${f.id}`;
+        const v = f.value ?? '';
+        const attr = `id="${id}" data-f="${f.id}"${f.readonly ? ' readonly' : ''}${f.maxlength ? ` maxlength="${f.maxlength}"` : ''}`;
+        if (f.type === 'select') return `<select ${attr}>${f.options.map((o) => `<option value="${esc(o.value)}"${String(o.value) === String(v) ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}</select>`;
+        if (f.type === 'textarea') return `<textarea ${attr} rows="${f.rows || 3}" placeholder="${esc(f.placeholder || '')}">${esc(v)}</textarea>`;
+        const kind = f.type === 'number' ? `type="number" inputmode="numeric" min="${f.min ?? ''}" max="${f.max ?? ''}" step="${f.step ?? 1}"` : 'type="text" autocomplete="off"';
+        const list = f.list?.length ? ` list="${id}_l"` : '';
+        return `<input ${attr} ${kind} value="${esc(v)}" placeholder="${esc(f.placeholder || '')}"${list}>${list ? `<datalist id="${id}_l">${f.list.map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>` : ''}`;
+    };
+    const row = (f) => `<div class="ff5vst_field" data-row="${f.id}"><label for="${uid}_${f.id}">${esc(f.label)}</label>${control(f)}${f.hint ? `<div class="ff5vst_hint">${f.hint}</div>` : ''}<div class="ff5vst_err" data-err="${f.id}"></div></div>`;
+
+    const root = document.createElement('div');
+    root.id = 'ff5vst_modal';
+    root.innerHTML = `<div class="ff5vst_modal_box" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+<div class="ff5vst_modal_head"><span>${esc(title)}</span><span class="ff5vst_close" data-close title="Cancel">✕</span></div>
+<div class="ff5vst_modal_body">${intro ? `<div class="ff5vst_intro">${intro}</div>` : ''}${fields.map(row).join('')}<div class="ff5vst_live" hidden></div><div class="ff5vst_ferr" hidden></div></div>
+<div class="ff5vst_modal_foot"><button class="ff5vst_btn_s" data-close>Cancel</button><button class="ff5vst_btn_p" data-save>${esc(submit)}</button></div></div>`;
+
+    const el = (id) => root.querySelector(`[data-f="${id}"]`);
+    const read = () => Object.fromEntries(fields.map((f) => {
+        const raw = el(f.id).value;
+        return [f.id, f.type === 'number' ? (raw.trim() === '' ? null : Number(raw)) : raw.trim()];
+    }));
+    const shown = (f, v) => !f.showIf || f.showIf(v);
+    const refresh = () => {
+        const v = read();
+        for (const f of fields) root.querySelector(`[data-row="${f.id}"]`).hidden = !shown(f, v);
+        const box = root.querySelector('.ff5vst_live');
+        const html = live ? live(v) : '';
+        box.hidden = !html;
+        box.innerHTML = html || '';
+    };
+    const fail = (id, msg) => { root.querySelector(`[data-err="${id}"]`).textContent = msg; el(id).focus(); };
+    const save = () => {
+        const v = read();
+        root.querySelectorAll('[data-err]').forEach((e) => { e.textContent = ''; });
+        const fe = root.querySelector('.ff5vst_ferr');
+        fe.hidden = true;
+        for (const f of fields) {
+            if (!shown(f, v)) continue;
+            const x = v[f.id];
+            if (f.required && (x === null || x === '')) return fail(f.id, 'Please fill this in.');
+            if (f.type === 'number' && x !== null && (!Number.isInteger(x) || (f.min != null && x < f.min) || (f.max != null && x > f.max))) {
+                return fail(f.id, `Enter a whole number${f.min != null && f.max != null ? ` from ${f.min} to ${f.max}` : ''}.`);
             }
         }
+        const res = onSubmit(v);
+        if (typeof res === 'string') { fe.textContent = res; fe.hidden = false; return; }
+        closeForm();
+    };
 
-        saveRegistry(registry);
-        updateInjection();
-        // Safe to catch up the full list now — this fires on blur, so focus
-        // has already moved and renderEntityList() won't clobber anything.
-        renderEntityList();
+    root.addEventListener('click', (e) => {
+        if (e.target.closest('[data-close]')) closeForm();
+        else if (e.target.closest('[data-save]')) save();
     });
+    root.addEventListener('input', refresh);
+    root.addEventListener('change', refresh);
+    root.addEventListener('keydown', (e) => {
+        e.stopPropagation(); // keep SillyTavern's own shortcuts out of the form
+        if (e.key === 'Enter' && !['TEXTAREA', 'BUTTON'].includes(e.target.tagName)) { e.preventDefault(); save(); }
+    });
+    // Esc works even after a click outside moved the focus away from the form
+    const onEsc = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeForm(); } };
+    document.addEventListener('keydown', onEsc, true);
+    root._off = () => document.removeEventListener('keydown', onEsc, true);
+    document.body.appendChild(root);
+    activeForm = root;
+    refresh();
+    const first = fields.find((f) => !f.readonly && shown(f, read()));
+    if (first) { const c = el(first.id); c.focus(); c.select?.(); }
+    return root;
+}
 
-    $doc.on('change', '.crt_lock_toggle', function () {
-        const $el = $(this);
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, $el.data('entity'));
-        const field = $el.data('field');
-        entity.locks[field] = $el.is(':checked');
-        saveRegistry(registry);
-    });
+const AREA_HELP = {
+    any: 'Any roll', social: 'Social: persuasion, deception, charm', combat: 'Combat: fighting, shooting', stealth: 'Stealth: sneaking, theft, locks',
+    knowledge: 'Knowledge: lore, investigation, medicine', survival: 'Survival: tracking, foraging', craft: 'Craft: repair, cooking, building',
+    magic: 'Magic: spells, rituals', physical: 'Physical: athletics, climbing',
+};
+const AREA_OPTIONS = ['any', ...DOMAINS.filter((d) => d !== 'any')].map((d) => ({ value: d, label: AREA_HELP[d] }));
+const BONUS_OPTIONS = [[-2, '−2 (heavy penalty)'], [-1, '−1 (small penalty)'], [0, '0 (no effect on rolls)'], [1, '+1 (small bonus)'], [2, '+2 (big bonus)']].map(([value, label]) => ({ value, label }));
+const NOTE_TAGS = {
+    R: { name: 'Reminder', what: 'a rule, a knowledge limit or an out-of-character instruction the narrator must keep in mind', eg: 'Stacy does not know about the Eclipse Protocol.' },
+    T: { name: 'Thread', what: 'a plot line, loose end or foreshadowing to pay off later', eg: 'Walmart trip tomorrow, Catherine must be home by 4 PM.' },
+    D: { name: 'Debug', what: 'a logic check or oddity the narrator should verify', eg: 'Verify the bond cap check was applied this turn.' },
+};
 
-    $doc.on('change', '.crt_include_toggle', function () {
-        const $el = $(this);
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, $el.data('entity'));
-        entity.included = $el.is(':checked');
-        saveRegistry(registry);
-        updateInjection();
+function dialogBond(k) {
+    const b = getState().bonds[k];
+    if (!b) return;
+    openForm({
+        title: `Edit bond: ${b.name} ⟷ you`,
+        intro: 'The engine moves these numbers by itself. Use this only to correct a mistake.',
+        fields: [
+            { id: 'bond', label: 'Bond', type: 'number', min: -5, max: 20, required: true, value: b.bond, hint: '−5 hostile · 0 neutral · +20 devoted. Every 5th turn, 7 or more Sparks turn into +1 Bond.' },
+            { id: 'sparks', label: 'Sparks', type: 'number', min: 0, max: 99, required: true, value: b.sparks, hint: 'Fondness points from kind moments. They convert to Bond (7 or more, on every 5th turn).' },
+            { id: 'grudge', label: 'Grudge', type: 'number', min: 0, max: 99, required: true, value: b.grudge, hint: 'Resentment. Fades by 1 every 3 turns; at 5 or more it costs 1 Bond.' },
+        ],
+        live: (v) => (Number.isInteger(v.bond) ? `<b>${tierWord(v.bond)}</b> — ${gateFor(v.bond)}${diceOn() ? `. Rolls against them: ${dcModForBond(v.bond) ? `${sg(dcModForBond(v.bond))} to the target` : 'no shift'}` : ''}.` : ''),
+        onSubmit: (v) => saveMutation((s) => {
+            const x = s.bonds[k];
+            if (!x) return;
+            Object.assign(x, { bond: v.bond, sparks: v.sparks, grudge: v.grudge });
+            hist(x, s.turn, 'manual', 'edited by you');
+        }),
     });
+}
 
-    $doc.on('change', '.crt_exclude_extraction_toggle', function () {
-        const $el = $(this);
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, $el.data('entity'));
-        entity.excludeFromExtraction = $el.is(':checked');
-        saveRegistry(registry);
-    });
+const INV_INTRO = {
+    items: 'Things you carry. Adding something you already have increases its amount. For money or ammo use the singular name (gold coin) and an amount.',
+    titles: 'A title is a reputation you earned (Charmer, Dragon Slayer). It gives a bonus to dice rolls in its area.',
+    skills: 'A skill is something your character is trained in. It gives a bonus to dice rolls in its area.',
+    status: 'A temporary condition (Injured, Tired, Inspired). Remove it with ✕ when it ends. Use a negative bonus for penalties.',
+};
+const KIND_NAME = { items: 'item', titles: 'title', skills: 'skill', status: 'status' };
 
-    $doc.on('click', '.crt_delete_entity', function () {
-        const name = $(this).data('entity');
-        const registry = getRegistry();
-        delete registry.entities[name];
-        expandedEntityNames.delete(name);
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-
-    $doc.on('click', '.crt_add_critical_fact_btn', function () {
-        const name = $(this).data('entity');
-        const $input = $(this).siblings('.crt_add_critical_fact_input');
-        const text = $input.val().trim();
-        if (!text) return;
-
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, name);
-        entity.criticalFacts.push(text);
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-    $doc.on('keydown', '.crt_add_critical_fact_input', function (e) {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            $(this).trigger('blur'); // blur first — a synthetic click below doesn't blur it on its own
-            $(this).siblings('.crt_add_critical_fact_btn').trigger('click');
-        }
-    });
-
-    $doc.on('click', '.crt_critical_fact_delete', function () {
-        const name = $(this).data('entity');
-        const index = $(this).data('index');
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, name);
-        entity.criticalFacts.splice(index, 1);
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-
-    $doc.on('click', '.crt_add_key_fact_btn', function () {
-        const name = $(this).data('entity');
-        const $input = $(this).siblings('.crt_add_key_fact_input');
-        const text = $input.val().trim();
-        if (!text) return;
-
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, name);
-        if (!Array.isArray(entity.fields.key_facts)) entity.fields.key_facts = [];
-        entity.fields.key_facts.push(text);
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-    $doc.on('keydown', '.crt_add_key_fact_input', function (e) {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            $(this).trigger('blur');
-            $(this).siblings('.crt_add_key_fact_btn').trigger('click');
-        }
-    });
-
-    $doc.on('click', '.crt_key_fact_delete', function () {
-        const name = $(this).data('entity');
-        const index = $(this).data('index');
-        const registry = getRegistry();
-        const entity = ensureEntity(registry, name);
-        if (Array.isArray(entity.fields.key_facts)) entity.fields.key_facts.splice(index, 1);
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-
-    $doc.on('click', '.crt_entity_toggle_zone', function () {
-        const name = $(this).closest('.crt_entity_block').data('entity');
-        if (expandedEntityNames.has(name)) {
-            expandedEntityNames.delete(name);
-        } else {
-            expandedEntityNames.add(name);
-        }
-        renderEntityList();
-    });
-
-    $doc.on('click', '.crt_expand_all_btn', function (e) {
-        e.preventDefault();
-        const registry = getRegistry();
-        Object.keys(registry.entities).forEach(n => expandedEntityNames.add(n));
-        renderEntityList();
-    });
-    $doc.on('click', '.crt_collapse_all_btn', function (e) {
-        e.preventDefault();
-        expandedEntityNames.clear();
-        renderEntityList();
-    });
-
-    $doc.on('click', '.crt_section_header', function () {
-        $(this).closest('.crt_section').toggleClass('crt_section_open');
-    });
-
-    $doc.on('click', '.crt_conflict_accept', function () {
-        resolveConflict($(this).data('id'), true);
-    });
-    $doc.on('click', '.crt_conflict_reject', function () {
-        resolveConflict($(this).data('id'), false);
-    });
-
-    $doc.on('click', '.crt_rescan_btn', function () {
-        runExtraction(true);
-    });
-
-    $doc.on('click', '.crt_export_json_link', function (e) {
-        e.preventDefault();
-        exportHeightChart();
-    });
-
-    $doc.on('click', '.crt_add_entity_btn', function () {
-        const $input = $(this).siblings('.crt_add_entity_input');
-        addEntityManually($input.val());
-        $input.val('');
-    });
-    $doc.on('keydown', '.crt_add_entity_input', function (e) {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            addEntityManually($(this).val());
-            $(this).val('').trigger('blur'); // blur so the guard below doesn't suppress the refresh that shows it
-        }
-    });
-
-    $doc.on('change', '.crt_world_notes_input', function () {
-        const registry = getRegistry();
-        if (!registry.worldNotes) registry.worldNotes = { text: '', locked: false };
-        if (registry.worldNotes.locked) {
-            // Shouldn't normally fire (readonly blocks typing) — guard anyway
-            // and re-sync in case it somehow did.
-            renderWorldNotes(registry);
-            return;
-        }
-        registry.worldNotes.text = $(this).val();
-        saveRegistry(registry);
-        updateInjection();
-    });
-
-    $doc.on('change', '.crt_world_notes_lock', function () {
-        const registry = getRegistry();
-        if (!registry.worldNotes) registry.worldNotes = { text: '', locked: false };
-        registry.worldNotes.locked = $(this).is(':checked');
-        saveRegistry(registry);
-        renderWorldNotes(registry);
-    });
-
-    $doc.on('change', '.crt_relationship_lock', function () {
-        const id = $(this).data('id');
-        const registry = getRegistry();
-        const rel = registry.relationships.find(r => r.id === id);
-        if (rel) rel.locked = $(this).is(':checked');
-        saveRegistry(registry);
-    });
-
-    $doc.on('click', '.crt_relationship_delete', function () {
-        const id = $(this).data('id');
-        const registry = getRegistry();
-        registry.relationships = registry.relationships.filter(r => r.id !== id);
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-
-    $doc.on('change', '.crt_relationship_label_input', function () {
-        const id = $(this).data('id');
-        const registry = getRegistry();
-        const rel = registry.relationships.find(r => r.id === id);
-        if (rel) rel.label = $(this).val();
-        saveRegistry(registry);
-        updateInjection();
-        renderEntityList();
-    });
-
-    $doc.on('click', '.crt_add_relationship_btn', function () {
-        const $row = $(this).closest('.crt_add_relationship_row');
-        const added = addRelationshipManually(
-            $row.find('.crt_add_relationship_name1').val(),
-            $row.find('.crt_add_relationship_label').val(),
-            $row.find('.crt_add_relationship_name2').val(),
+function dialogInv(kind, i = null) {
+    const list = getState().inventory[kind];
+    const cur = i == null ? null : list[i];
+    if (!list || (i != null && !cur)) return;
+    const isItem = kind === 'items';
+    const fields = [{ id: 'name', label: isItem ? 'Item' : 'Name', type: 'text', required: true, value: cur?.name ?? '', placeholder: isItem ? 'e.g. gold coin, rope, iron sword' : kind === 'status' ? 'e.g. Injured' : 'e.g. Charmer' }];
+    if (isItem) {
+        fields.push({ id: 'qty', label: cur ? 'Amount you have now' : 'Amount to add', type: 'number', required: true, min: cur ? 0 : 1, max: MAX_QTY, value: cur ? qtyOf(cur) : 1, hint: cur ? 'Enter 0 to remove the item.' : 'Added to the stack if you already have it.' });
+    } else if (diceOn()) {
+        fields.push(
+            { id: 'domain', label: 'Applies to', type: 'select', options: AREA_OPTIONS, value: cur?.domain ?? 'any', hint: 'The kind of dice roll this affects.' },
+            { id: 'mod', label: 'Bonus to those rolls', type: 'select', options: BONUS_OPTIONS, value: cur ? cur.mod : (kind === 'status' ? -1 : 1), hint: 'Bonuses add up to at most +2, penalties to at most −2.' },
         );
-        if (added) {
-            $row.find('.crt_add_relationship_name1, .crt_add_relationship_name2, .crt_add_relationship_label').val('');
-        }
-    });
-
-    $doc.on('click', '.crt_relationship_conflict_accept', function () {
-        resolveRelationshipConflict($(this).data('id'), true);
-    });
-    $doc.on('click', '.crt_relationship_conflict_reject', function () {
-        resolveRelationshipConflict($(this).data('id'), false);
-    });
-
-    // Settings-drawer-only controls (unique ids, so no delegation collision risk)
-    $doc.on('change', '#crt_enabled', function () {
-        getSettings().enabled = $(this).is(':checked');
-        updateInjection();
-    });
-    $doc.on('change', '#crt_auto_extract', function () {
-        getSettings().autoExtract = $(this).is(':checked');
-    });
-    $doc.on('change', '#crt_auto_lock', function () {
-        getSettings().autoLockIdentityFields = $(this).is(':checked');
-    });
-    $doc.on('change', '#crt_extract_every_n', function () {
-        getSettings().extractEveryN = Number($(this).val()) || defaultSettings.extractEveryN;
-    });
-    $doc.on('change', '#crt_extraction_window', function () {
-        getSettings().extractionWindow = Number($(this).val()) || defaultSettings.extractionWindow;
-    });
-    $doc.on('change', '#crt_injection_depth', function () {
-        getSettings().injectionDepth = Number($(this).val()) || defaultSettings.injectionDepth;
-        updateInjection();
-    });
-    $doc.on('change', '#crt_critical_facts_depth', function () {
-        getSettings().criticalFactsDepth = Number($(this).val()) || defaultSettings.criticalFactsDepth;
-        updateInjection();
-    });
-    $doc.on('change', '#crt_fallback_response_length', function () {
-        getSettings().fallbackResponseLength = Number($(this).val()) || defaultSettings.fallbackResponseLength;
-    });
-    $doc.on('change', '#crt_kobold_url', function () {
-        getSettings().koboldBaseUrl = $(this).val().trim();
-    });
-    $doc.on('change', '#crt_kobold_max_context', function () {
-        getSettings().koboldMaxContext = Number($(this).val()) || defaultSettings.koboldMaxContext;
-    });
-    $doc.on('change', '#crt_kobold_max_length', function () {
-        getSettings().koboldMaxLength = Number($(this).val()) || defaultSettings.koboldMaxLength;
-    });
-
-    // Floating window controls
-    $doc.on('click', '#crt_toggle_button', function () {
-        toggleFloatingPanel();
-    });
-    $doc.on('click', '#crt_floating_close', function () {
-        setFloatingPanelOpen(false);
-    });
-}
-
-function addEntityManually(rawName) {
-    const name = String(rawName || '').trim();
-    if (!name) return;
-
-    const registry = getRegistry();
-    if (registry.entities[name]) {
-        setStatus(`"${name}" is already in the registry — edit their fields below instead.`, 'error');
-        return;
     }
-
-    ensureEntity(registry, name);
-    saveRegistry(registry);
-    renderEntityList();
-    setStatus(`Added "${name}" manually. Fill in fields below, or wait for the next extraction pass to fill in what it can.`, 'ok');
-}
-
-// Manual entry always wins outright — locks only guard against extraction's
-// own (fallible) guesses, never against something you typed in yourself.
-function upsertRelationshipManually(registry, rel) {
-    const key = relationshipKey(rel);
-    const idx = registry.relationships.findIndex(r => relationshipKey(r) === key);
-    if (idx === -1) {
-        registry.relationships.push({ id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, ...rel, locked: false });
-    } else {
-        registry.relationships[idx] = { ...registry.relationships[idx], ...rel };
-    }
-}
-
-// Manual adds are always type "other" — the fixed parent_child/spouse/
-// sibling vocabulary exists so a small extraction model has an unambiguous,
-// bounded choice (see the design note above RELATIONSHIP_TYPES); a person
-// typing the relationship out by hand doesn't have that reliability problem,
-// so they just write the whole phrase. Extraction can still produce the
-// other three types; they're just not offered here as a manual option.
-function addRelationshipManually(rawName1, rawLabel, rawName2) {
-    const registry = getRegistry();
-
-    if (!String(rawName1 || '').trim() || !String(rawName2 || '').trim()) {
-        setStatus('Both names are needed to add a relationship.', 'error');
-        return false;
-    }
-
-    const name1 = resolveEntityName(registry, rawName1);
-    const name2 = resolveEntityName(registry, rawName2);
-    if (!name1 || !name2) {
-        const missing = [!name1 ? `"${rawName1}"` : null, !name2 ? `"${rawName2}"` : null].filter(Boolean).join(' and ');
-        setStatus(`${missing} not found among tracked characters — check spelling, or add them above first.`, 'error');
-        return false;
-    }
-    if (name1 === name2) {
-        setStatus('A character can\'t have a relationship with themselves.', 'error');
-        return false;
-    }
-    if (!String(rawLabel || '').trim()) {
-        setStatus('Describe the relationship (e.g. "is rivals with") before adding it.', 'error');
-        return false;
-    }
-
-    const rel = { type: 'other', a: name1, b: name2, label: String(rawLabel).trim() };
-
-    upsertRelationshipManually(registry, rel);
-    saveRegistry(registry);
-    updateInjection();
-    renderEntityList();
-    setStatus(`Added: ${relationshipSentence(rel)}`, 'ok');
-    return true;
-}
-
-function resolveRelationshipConflict(id, accept) {
-    const registry = getRegistry();
-    const idx = registry.pendingRelationshipConflicts.findIndex(c => c.id === id);
-    if (idx === -1) return;
-
-    const conflict = registry.pendingRelationshipConflicts[idx];
-    if (accept) {
-        if (conflict.isNewContradictingEdge) {
-            // The old locked edge was wrong — replace it with the proposed one.
-            registry.relationships = registry.relationships.filter(r => r.id !== conflict.relationshipId);
-            registry.relationships.push({
-                id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                ...conflict.proposedEdge,
-                locked: false,
+    const rankOn = kind === 'skills' && getState().settings.modules.levels === true;
+    if (rankOn) fields.push({ id: 'rank', label: 'Skill rank', type: 'select', options: Array.from({ length: SKILL_RANK_MAX }, (_, k) => ({ value: k + 1, label: `${k + 1} · ${skillRankName(k + 1)}` })), value: cur ? skillRankOf(cur) : 1, hint: 'Normally earned by using the skill in rolls. Ranks 1–5 give +1 and ranks 6–10 give +2 (at most +2 in total). Changing the rank here resets the practice.' });
+    openForm({
+        title: `${cur ? 'Edit' : 'Add'} ${KIND_NAME[kind]}`,
+        intro: INV_INTRO[kind],
+        fields,
+        submit: cur ? 'Save' : 'Add',
+        onSubmit: (v) => {
+            if (!isItem && list.some((e, j) => j !== i && norm(e.name) === norm(v.name))) return `You already have a ${KIND_NAME[kind]} called "${v.name}".`;
+            saveMutation((s) => {
+                const L = s.inventory[kind];
+                if (isItem) {
+                    if (cur) {
+                        const e = L[i];
+                        if (!e) return;
+                        if (v.qty <= 0) { L.splice(i, 1); return; }
+                        Object.assign(e, { name: parseItem(v.name, '').name || v.name, qty: v.qty, turn: s.turn, countable: e.countable || v.qty > 1 });
+                        return;
+                    }
+                    const it = parseItem(v.name, v.qty);
+                    const at = findItem(L, it.name);
+                    if (at >= 0) Object.assign(L[at], { qty: Math.min(MAX_QTY, qtyOf(L[at]) + it.qty), countable: true, turn: s.turn });
+                    else L.push({ name: it.name, qty: it.qty, countable: it.qty > 1, turn: s.turn });
+                    return;
+                }
+                const entry = { name: v.name, domain: normDomain(v.domain ?? cur?.domain ?? 'any'), mod: v.mod != null ? parseMod(String(v.mod), 0) : (cur?.mod ?? 0), turn: s.turn };
+                if (rankOn && v.rank != null) { // a rank chosen by hand: raising it also raises the bonus to match; lowering it is your explicit choice
+                    const r = clamp(Number(v.rank) || 1, 1, SKILL_RANK_MAX);
+                    const prev = cur ? skillRankOf(cur) : 0;
+                    entry.rank = r;
+                    entry.practice = cur && prev === r ? (Number(cur.practice) || 0) : 0;
+                    if (r > prev && entry.mod > 0) entry.mod = Math.max(entry.mod, skillMod(r));
+                }
+                if (cur) { if (L[i]) Object.assign(L[i], entry); } else L.push(entry);
             });
-        } else {
-            const rel = registry.relationships.find(r => r.id === conflict.relationshipId);
-            if (rel) rel.label = conflict.newLabel;
+        },
+    });
+}
+
+function dialogNote(i = null) {
+    const cur = i == null ? null : getState().gmNotebook[i];
+    if (i != null && !cur) return;
+    openForm({
+        title: cur ? 'Edit GM note' : 'Add GM note',
+        submit: cur ? 'Save' : 'Add note',
+        intro: 'The narrator re-reads these notes every turn. Keep each one to a sentence or two. The notebook holds 20 notes; adding more drops the oldest automatic one.',
+        fields: [
+            { id: 'tag', label: 'Type', type: 'select', value: cur?.tag ?? 'T', options: Object.entries(NOTE_TAGS).map(([value, n]) => ({ value, label: `${value} — ${n.name}` })) },
+            { id: 'text', label: 'Note', type: 'textarea', required: true, maxlength: 300, rows: 3, value: cur?.text ?? '', placeholder: 'One or two sentences' },
+        ],
+        live: (v) => (NOTE_TAGS[v.tag] ? `<b>${NOTE_TAGS[v.tag].name}</b>: ${NOTE_TAGS[v.tag].what}.<br><span class="ff5vst_muted">Example: ${esc(NOTE_TAGS[v.tag].eg)}</span>` : ''),
+        onSubmit: (v) => {
+            if (getState().gmNotebook.some((e, j) => j !== i && norm(e.text) === norm(v.text))) return 'A note with this text already exists.';
+            saveMutation((s) => {
+                if (cur) { const e = s.gmNotebook[i]; if (e) Object.assign(e, { tag: v.tag, text: v.text }); }
+                else addNote(s, { tag: v.tag, text: v.text, turn: s.turn, manual: true }, [], () => {});
+            });
+        },
+    });
+}
+
+function dialogLocation(k = null) {
+    const s = getState();
+    const cur = k ? s.npcLocations[k] : null;
+    if (k && !cur) return;
+    const known = [...new Set([...Object.values(s.bonds), ...Object.values(s.agendas), ...Object.values(s.npcLocations)].map((n) => n.name))];
+    openForm({
+        title: cur ? `Edit location: ${cur.name}` : 'Set NPC location',
+        submit: cur ? 'Save' : 'Set location',
+        intro: 'Where an NPC is right now. The narrator sees it in its ledger.',
+        fields: [
+            { id: 'npc', label: 'NPC', type: 'text', required: true, readonly: !!cur, value: cur?.name ?? '', list: known, placeholder: 'Pick a known NPC or type a name', hint: cur ? '' : 'Setting a location for an NPC who already has one replaces it.' },
+            { id: 'place', label: 'Location', type: 'text', required: true, value: cur?.location ?? '', placeholder: 'e.g. Entrance Hall, market square' },
+            { id: 'activity', label: 'Doing (optional)', type: 'text', value: cur?.activity ?? '', placeholder: 'e.g. polishing armor' },
+        ],
+        onSubmit: (v) => saveMutation((st) => { st.npcLocations[nk(v.npc)] = { name: v.npc, location: v.place.slice(0, 120), activity: v.activity.slice(0, 120) }; }),
+    });
+}
+
+function dialogScene() {
+    const p = getState().physics;
+    openForm({
+        title: p.updatedTurn ? 'Edit scene' : 'Describe scene',
+        intro: 'The current scene as the narrator should treat it. It is remembered for 5 turns, or until the location changes.',
+        fields: [
+            { id: 'env', label: 'Surroundings', type: 'textarea', rows: 2, value: p.env, placeholder: 'Hazards, magic, weather…', hint: 'e.g. heavy rain, slippery floor, a faint magical hum.' },
+            { id: 'layout', label: 'Who stands where', type: 'textarea', rows: 3, value: p.physics, placeholder: 'Positions, distances, what can see what…', hint: 'e.g. Daniel by the door, Ami 3 m away on the bed; the window is behind her.' },
+        ],
+        onSubmit: (v) => {
+            if (!v.env && !v.layout) return 'Fill in at least one of the two fields.';
+            saveMutation((s) => { s.physics = { env: v.env.slice(0, 300), physics: v.layout.slice(0, 300), updatedTurn: Math.max(1, s.turn), loc: s.location }; });
+        },
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* Levels: panel section and dialogs                                   */
+/* ------------------------------------------------------------------ */
+
+const fmtN = (n) => Math.round(Number(n) || 0).toLocaleString('en-US');
+
+/** ONE XP bar: combat (gold) and work (pink) are two parts of the same total; the tick marks how far work may fill it. */
+function xpBar(p, need, workCap) {
+    const total = Math.min(p.xp, need);
+    const work = Math.min(p.activityXp, total);
+    const fight = total - work;
+    const pct = (n) => clamp((n / need) * 100, 0, 100);
+    const tick = workCap > 0 && workCap < need ? `<b class="cap" style="left:${pct(workCap)}%"></b>` : '';
+    return `<div class="ff5vst_brow"><span class="ff5vst_blabel xp">XP ${Math.floor(pct(total))}%</span><div class="ff5vst_btrack xpt" title="One XP bar. Gold = XP from fighting, pink = XP from work (the tick is the most work can ever give per level)."><i class="xp" style="width:${pct(fight)}%"></i><i class="work" style="width:${pct(work)}%"></i>${tick}</div></div>`;
+}
+
+export function levelsBody(s, ed) {
+    const L = s.levels;
+    if (!L) return NONE;
+    const p = L.player;
+    const cfg = levelCfg(s);
+    const need = needXp(p.level);
+    const maxed = p.level >= LEVEL_MAX;
+    const workCap = Math.floor(cfg.activityCap * need);
+    let h = `<div class="ff5vst_card"><div class="ff5vst_ctitle">Lv ${p.level} <span class="ff5vst_muted">· ${esc(rankOf(p.level).name)}</span>${ed ? ` ${editBtn('lvl-set')}` : ''}</div>`;
+    h += maxed ? '<div class="ff5vst_muted ff5vst_cmeta">max level</div>' : xpBar(p, need, workCap);
+    if (!maxed) {
+        h += `<div class="ff5vst_muted ff5vst_cmeta">${fmtN(p.xp)} / ${fmtN(need)} XP — <span style="color:#f9e2af">fighting ${fmtN(p.xp - Math.min(p.activityXp, p.xp))}</span> + <span style="color:#f5c2e7">work ${fmtN(Math.min(p.activityXp, p.xp))}</span> (work can add at most ${fmtN(workCap)} per level) · pace ×${cfg.pace}${cfg.combatMult !== 1 ? ` · combat ×${cfg.combatMult}` : ''}</div>`;
+    }
+    if (ed) h += `<div class="ff5vst_ctrls"><button class="ff5vst_btn_s" data-act="lvl-set" title="Set your level by hand (start a story at level 70, correct a mistake)">✎ Set level</button><button class="ff5vst_btn_s" data-act="lvl-cfg" title="XP pace, the cap on work XP, party share, LitRPG mode">⚙ Level settings</button><button class="ff5vst_btn_s" data-act="lvl-xp" title="Combat XP multipliers: how much more a stronger foe pays, boss and elite bonuses, how much one fight can pay">⚔ Combat XP</button><button class="ff5vst_btn_s" data-act="lvl-sim" title="Try fights without writing to the chat: see what the dice would do">🧪 Fight simulator</button></div>`;
+    h += '</div>';
+
+    const party = Object.entries(L.party || {});
+    const partyRows = party.map(([k, m]) => {
+        const nd = needXp(m.level);
+        const awayBtn = `<span class="ff5vst_x" data-act="party-away" data-k="${esc(k)}" title="${m.away ? 'Back in the fight' : 'Away: injured, resting or elsewhere (not in fights, earns no XP)'}">${m.away ? '▶' : '💤'}</span>`;
+        return `<li${m.away ? ' style="opacity:.6"' : ''}><b>${esc(m.name)}</b> Lv ${m.level} <span class="ff5vst_muted">${esc(rankOf(m.level).name)} · ${m.level >= LEVEL_MAX ? 'max' : `${Math.floor((m.xp / nd) * 100)}% XP`}${m.away ? ' · away' : ''}</span>${ed ? `${awayBtn}${editBtn('party-edit', `data-k="${esc(k)}"`)}${delBtn('party-del', `data-k="${esc(k)}"`)}` : ''}</li>`;
+    }).join('');
+    h += `<b>Party</b> <span class="ff5vst_muted">(allies fight beside you and level up too)</span>${partyRows ? `<ul class="ff5vst_list">${partyRows}</ul>` : NONE}`;
+    if (ed) h += '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="party-add" title="Add an ally to your party with a level">＋ Add party member</button></div>';
+
+    const live = new Set(engagedFoes(s));
+    const foes = Object.entries(L.foes).sort((a, b) => Number(!!b[1].manual) - Number(!!a[1].manual) || (b[1].lastTurn ?? 0) - (a[1].lastTurn ?? 0)).slice(0, ed ? 60 : 5);
+    const cx = s.levelCodex || {};
+    const rows = foes.map(([k, f]) => {
+        const viaRule = f.manual && !!codexFor(cx, f.name, f.named)?.word;
+        return `<li><b>${esc(f.name)}</b> Lv ${f.level} <span class="ff5vst_muted">${esc(rankOf(f.level).name)}${f.manual ? (viaRule ? ' · by rule' : ' ✎') : ''}${f.unseen ? ' · not met yet' : ''}${f.defeated ? ' · defeated' : ''}${f.grown ? ` · grew +${f.grown}` : ''}${live.has(f) ? ` · fighting ×${f.live}` : ''} · ${esc(powerWord(p.level, f.level))}</span>${ed ? `${editBtn('foe-edit', `data-k="${esc(k)}"`)}${f.manual && !viaRule ? delBtn('foe-del', `data-k="${esc(k)}"`) : ''}` : ''}</li>`;
+    }).join('');
+    h += `<b>Foes &amp; NPC levels</b>${rows ? `<ul class="ff5vst_list">${rows}</ul>` : NONE}`;
+    const odds = sideOdds(s);
+    if (odds) h += `<div class="ff5vst_muted">Battle now: your side vs ${odds.foes} foe${odds.foes > 1 ? 's' : ''} — <b>${esc(odds.word)}</b></div>`;
+    if (ed) {
+        const rules = Object.entries(cx).filter(([, c]) => c.word);
+        if (rules.length) h += `<b>Level rules</b> <span class="ff5vst_muted">(every unnamed foe with the word)</span><ul class="ff5vst_list">${rules.map(([k, c]) => `<li><b>${esc(c.name)}</b> → Lv ${c.lo}${c.hi > c.lo ? `–${c.hi}` : ''}${editBtn('rule-edit', `data-k="${esc(k)}"`)}${delBtn('rule-del', `data-k="${esc(k)}"`)}</li>`).join('')}</ul>`;
+        h += '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="foe-add" title="Give an NPC or monster a fixed level (or a rule for every foe of a kind), even before they appear">＋ Set NPC level / rule</button></div>';
+    }
+
+    if (ed) {
+        const logRows = L.log.slice(-10).reverse().map((e) => `<div class="ff5vst_line"><span class="ff5vst_muted">t${e.turn}</span> ${esc(e.note)}${e.xp ? ` <b>+${e.xp}</b>` : ''}</div>`).join('');
+        h += `<b>Recent XP</b>${logRows || NONE}`;
+        const edits = Object.values(s.levelEdits || {}).sort((a, b) => a.atTurn - b.atTurn);
+        if (edits.length) {
+            h += `<b>Level edits</b><ul class="ff5vst_list">${edits.map((e) => `<li>t${e.atTurn}: ${esc(editText(e))}${delBtn('edit-del', `data-k="${esc(e.id)}"`)}</li>`).join('')}</ul><div class="ff5vst_muted">Removing an edit forgets it (a Rebuild will not reapply it); it does not change the current level.</div>`;
         }
     }
-
-    registry.pendingRelationshipConflicts.splice(idx, 1);
-    saveRegistry(registry);
-    updateInjection();
-    renderEntityList();
+    return h;
 }
 
-function resolveConflict(id, accept) {
-    const registry = getRegistry();
-    const idx = registry.pendingConflicts.findIndex(c => c.id === id);
-    if (idx === -1) return;
-
-    const conflict = registry.pendingConflicts[idx];
-    if (accept) {
-        const entity = ensureEntity(registry, conflict.entity);
-        entity.fields[conflict.field] = conflict.newValue;
+const editText = (e) => {
+    if (e.target && e.target !== 'player') {
+        if (e.op === 'leave') return `${e.name} leaves the party`;
+        if (e.op === 'away') return `${e.name} goes away`;
+        if (e.op === 'back') return `${e.name} is back`;
+        return `${e.op === 'join' ? 'add' : 'set'} ${e.name} Lv ${e.level}${e.xpPct ? ` +${e.xpPct}%` : ''}`;
     }
-    registry.pendingConflicts.splice(idx, 1);
-    saveRegistry(registry);
-    renderEntityList();
-}
+    return `set Lv ${e.level}${e.xpPct ? ` +${e.xpPct}%` : ''}`;
+};
 
-// ---------------------------------------------------------------------------
-// UI — settings-drawer panel
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// UI — collapsible section shell used for every major block in both panels.
-// Purely CSS-class-driven (crt_section_open) rather than JS-tracked state:
-// these wrapper elements are only ever built once at mount (unlike per-
-// character blocks, which get fully rebuilt on every render), so a toggled
-// class here survives every subsequent renderEntityList() call for free.
-// ---------------------------------------------------------------------------
-function sectionHtml(title, bodyHtml, { startOpen = false, badgeHtml = '' } = {}) {
-    return `
-        <div class="crt_section${startOpen ? ' crt_section_open' : ''}">
-            <div class="crt_section_header">
-                <span class="crt_section_chevron fa-solid fa-chevron-right"></span>
-                <span class="crt_section_title">${title}</span>
-                ${badgeHtml}
-            </div>
-            <div class="crt_section_body">
-                ${bodyHtml}
-            </div>
-        </div>`;
-}
-
-function worldNotesBodyHtml() {
-    return `
-                <p class="crt_hint">Freeform — nothing here is ever touched by extraction. Write it yourself, lock it to prevent accidental edits, unlock to update when something important changes. Injected at the highest-priority position (alongside the scenario), not the rolling chat depth used for tracked characters.</p>
-                <textarea class="text_pole crt_world_notes_input" rows="4" placeholder="e.g. Setting: Ancient Greece, 430 BCE. City: Athens."></textarea>
-                <label class="checkbox_label crt_world_notes_lock_label">
-                    <input type="checkbox" class="crt_world_notes_lock" />
-                    Lock (prevent edits)
-                </label>`;
-}
-
-function relationshipsBodyHtml() {
-    // Manual adds are always type "other" with a free-typed phrase — a
-    // person typing the whole sentence doesn't need the bounded
-    // parent_child/spouse/sibling/other vocabulary that extraction relies
-    // on for small-model reliability (see the design note above
-    // RELATIONSHIP_TYPES). That vocabulary is still what extraction uses
-    // and still what's DISPLAYED for existing relationships either way —
-    // this only drops the type dropdown from the add-row itself, down to
-    // the three controls asked for: character, phrase, character.
-    return `
-                <p class="crt_hint">How tracked characters relate to EACH OTHER — not to {{user}} (that's still each character's own "relationship_to_user" field). One shared entry per relationship rather than a copy on each side, so there's nothing for two cards to contradict. Lock a relationship to protect it — a later proposal that disagrees (a changed label, or a new, contradicting parent/spouse) is queued below instead of applied silently.</p>
-                <div class="crt_relationship_conflict_list_target"></div>
-                <div class="crt_relationship_list_target"></div>
-                <div class="crt_add_relationship_row">
-                    <select class="text_pole crt_add_relationship_name1"></select>
-                    <input type="text" class="text_pole crt_add_relationship_label" placeholder="e.g. is rivals with" />
-                    <select class="text_pole crt_add_relationship_name2"></select>
-                    <button class="menu_button crt_add_relationship_btn">Add relationship</button>
-                </div>`;
-}
-
-function trackedCharactersBodyHtml() {
-    return `
-                <div class="crt_add_entity_row">
-                    <input type="text" class="text_pole crt_add_entity_input" placeholder="Character name (if a scan missed them)" />
-                    <button class="menu_button crt_add_entity_btn">Add character</button>
-                </div>
-                <a href="#" class="crt_export_json_link">Data-only JSON</a>
-                <div class="crt_conflict_list_target"></div>
-                <div class="crt_entity_list_target"></div>`;
-}
-
-const RELATIONSHIP_BADGE_HTML = '<span class="crt_badge crt_badge_relationship_count"></span><span class="crt_badge crt_badge_warn crt_badge_relationship_conflict_flag"></span>';
-const CHARACTERS_BADGE_HTML = '<span class="crt_badge crt_badge_character_count"></span><span class="crt_badge crt_badge_warn crt_badge_conflict_flag"></span>';
-
-function settingsPanelHtml() {
-    const settings = getSettings();
-    const settingsBody = `
-                <label class="checkbox_label">
-                    <input type="checkbox" id="crt_enabled" ${settings.enabled ? 'checked' : ''} />
-                    Enabled (inject registry into context)
-                </label>
-                <label class="checkbox_label">
-                    <input type="checkbox" id="crt_auto_extract" ${settings.autoExtract ? 'checked' : ''} />
-                    Auto-extract periodically
-                </label>
-                <label class="checkbox_label" title="Locks name/sex/pronouns/species the first time each gets a value, extracted or manual. A later disagreeing proposal goes to the conflict queue instead of overwriting silently.">
-                    <input type="checkbox" id="crt_auto_lock" ${settings.autoLockIdentityFields ? 'checked' : ''} />
-                    Auto-lock identity fields on first set
-                </label>
-                <div class="crt_setting_row">
-                    <label for="crt_extract_every_n">Extract every N messages</label>
-                    <input type="number" id="crt_extract_every_n" class="text_pole" min="5" value="${settings.extractEveryN}" />
-                </div>
-                <div class="crt_setting_row">
-                    <label for="crt_extraction_window">Messages sent per extraction pass</label>
-                    <input type="number" id="crt_extraction_window" class="text_pole" min="5" value="${settings.extractionWindow}" />
-                </div>
-                <div class="crt_setting_row">
-                    <label for="crt_injection_depth">Injection depth (Author's-Note-style)</label>
-                    <input type="number" id="crt_injection_depth" class="text_pole" min="0" value="${settings.injectionDepth}" />
-                </div>
-                <div class="crt_setting_row">
-                    <label for="crt_critical_facts_depth" title="Deliberately closer than the main injection depth above — see README">Critical constraints depth</label>
-                    <input type="number" id="crt_critical_facts_depth" class="text_pole" min="0" value="${settings.criticalFactsDepth}" />
-                </div>
-                <div class="crt_setting_row">
-                    <label for="crt_fallback_response_length">Extraction response length (tokens, non-grammar path)</label>
-                    <input type="number" id="crt_fallback_response_length" class="text_pole" min="128" value="${settings.fallbackResponseLength}" />
-                </div>
-                <p class="crt_hint">Independent of your main "Response (tokens)" setting — a full JSON registry dump usually needs more room than a normal chat reply. If extraction fails with NO_JSON/BAD_JSON, raise this rather than your main response length.</p>
-
-                <h4>Grammar-constrained extraction (optional, recommended)</h4>
-                <p class="crt_hint">Fill this in to force syntactically-valid JSON via KoboldCPP's grammar support (v1.44+) — eliminates most extraction parse failures. Leave blank to use the normal connection with an automatic repair retry instead.</p>
-                <div class="crt_setting_row">
-                    <label for="crt_kobold_url">KoboldCPP API URL</label>
-                    <input type="text" id="crt_kobold_url" class="text_pole" placeholder="http://127.0.0.1:5001" value="${settings.koboldBaseUrl}" />
-                </div>
-                <div class="crt_setting_row">
-                    <label for="crt_kobold_max_context">Max context (tokens)</label>
-                    <input type="number" id="crt_kobold_max_context" class="text_pole" min="512" value="${settings.koboldMaxContext}" />
-                </div>
-                <div class="crt_setting_row">
-                    <label for="crt_kobold_max_length">Max response length (tokens)</label>
-                    <input type="number" id="crt_kobold_max_length" class="text_pole" min="64" value="${settings.koboldMaxLength}" />
-                </div>`;
-
-    return `
-    <div id="crt_panel">
-        <div class="inline-drawer">
-            <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Character Registry Tracker</b>
-                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-            </div>
-            <div class="inline-drawer-content">
-                <button class="menu_button crt_rescan_btn">Rescan now</button>
-                <div class="crt_status crt_status_target"></div>
-
-                ${sectionHtml('Tracked characters', trackedCharactersBodyHtml(), { startOpen: true, badgeHtml: CHARACTERS_BADGE_HTML })}
-                ${sectionHtml('Relationships', relationshipsBodyHtml(), { startOpen: false, badgeHtml: RELATIONSHIP_BADGE_HTML })}
-                ${sectionHtml('World notes', worldNotesBodyHtml(), { startOpen: true })}
-                ${sectionHtml('Settings &amp; connection', settingsBody, { startOpen: false })}
-            </div>
-        </div>
-    </div>`;
-}
-
-// ---------------------------------------------------------------------------
-// UI — floating draggable window (quick access for mid-chat edits)
-// ---------------------------------------------------------------------------
-
-function floatingPanelHtml() {
-    return `
-    <div id="crt_floating_panel">
-        <div id="crt_floating_header">
-            <span>Character Registry</span>
-            <div id="crt_floating_close" class="fa-solid fa-xmark interactable" title="Close"></div>
-        </div>
-        <div id="crt_floating_body">
-            <button class="menu_button crt_rescan_btn">Rescan now</button>
-            <div class="crt_status crt_status_target"></div>
-
-            ${sectionHtml('Tracked characters', trackedCharactersBodyHtml(), { startOpen: true, badgeHtml: CHARACTERS_BADGE_HTML })}
-            ${sectionHtml('Relationships', relationshipsBodyHtml(), { startOpen: false, badgeHtml: RELATIONSHIP_BADGE_HTML })}
-            ${sectionHtml('World notes', worldNotesBodyHtml(), { startOpen: true })}
-        </div>
-    </div>`;
-}
-
-function toggleFloatingPanel() {
-    const settings = getSettings();
-    setFloatingPanelOpen(!settings.floatingPanelOpen);
-}
-
-function setFloatingPanelOpen(open) {
-    const settings = getSettings();
-    settings.floatingPanelOpen = open;
-    $('#crt_floating_panel').toggle(open);
-    if (open) {
-        renderEntityList();
-    }
-}
-
-function makeFloatingPanelDraggable() {
-    const $panel = $('#crt_floating_panel');
-    const $header = $('#crt_floating_header');
-    let dragging = false;
-    let offsetX = 0;
-    let offsetY = 0;
-
-    $header.on('mousedown', function (e) {
-        dragging = true;
-        const offset = $panel.offset();
-        offsetX = e.pageX - offset.left;
-        offsetY = e.pageY - offset.top;
-        e.preventDefault();
-    });
-
-    $(document).on('mousemove', function (e) {
-        if (!dragging) return;
-        const top = e.pageY - offsetY;
-        const left = e.pageX - offsetX;
-        $panel.css({ top: `${top}px`, left: `${left}px` });
-    });
-
-    $(document).on('mouseup', function () {
-        if (!dragging) return;
-        dragging = false;
-        const settings = getSettings();
-        settings.floatingPanelPos = { top: parseInt($panel.css('top')), left: parseInt($panel.css('left')) };
+function dialogPlayerLevel({ first = false } = {}) {
+    const st = getState();
+    const cur = st.levels.player;
+    const pctNow = cur.level >= LEVEL_MAX ? 0 : Math.floor((cur.xp / needXp(cur.level)) * 100);
+    openForm({
+        title: first ? 'Starting level' : 'Set your level',
+        intro: first
+            ? 'The level system is on. Pick the level your character starts at (1 for a fresh hero, 70 for a veteran). Past fights are not counted unless you run <b>Backfill chat</b>; XP from them would be added on top of this level.'
+            : 'Sets your level by hand. XP keeps counting from here. This is also how you correct a mistake, so lowering a level is allowed here and nowhere else.',
+        fields: [
+            { id: 'level', label: 'Level (1–999)', type: 'number', required: true, min: LEVEL_MIN, max: LEVEL_MAX, value: cur.level, hint: 'Ranks: 1–10 weak · 11–30 trained · 31–55 veteran · 56–100 elite · 101–200 epic · 201–400 heroic · 401+ legendary / mythic.' },
+            { id: 'pct', label: 'XP into this level (%)', type: 'number', min: 0, max: 99, value: pctNow, hint: '0 = the level was just reached.' },
+        ],
+        submit: 'Set level',
+        live: (v) => {
+            if (!Number.isInteger(v.level) || v.level < LEVEL_MIN || v.level > LEVEL_MAX) return '';
+            const warn = v.level < cur.level ? `<div style="color:#f9e2af">⚠ This lowers your level from ${cur.level}.</div>` : '';
+            return `<b>Lv ${v.level} · ${esc(rankOf(v.level).name)}</b><br><span class="ff5vst_muted">${fmtN(needXp(v.level))} XP to the next level · ≈ ${fightsPerLevel(v.level).toFixed(1)} equal-level fights</span>${warn}`;
+        },
+        onSubmit: (v) => {
+            if (v.level < cur.level && !confirm(`Lower your level from ${cur.level} to ${v.level}?`)) return 'Not saved: lowering a level needs your confirmation.';
+            saveMutation((s) => {
+                const id = `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+                const e = { id, atTurn: s.turn, target: 'player', op: 'set', level: v.level, xpPct: v.pct || 0 };
+                s.levelEdits[id] = e;
+                applyLevelEdit(s, e, s.turn); // live now; the side store replays it after rollbacks and rebuilds
+            });
+        },
     });
 }
 
-function injectToolbarButton(attemptsLeft = 20) {
-    if ($('#crt_toggle_button').length) return;
-    const $target = $('#rightSendForm');
-    if ($target.length === 0) {
-        if (attemptsLeft <= 0) {
-            console.warn('[Character Registry Tracker] Could not find #rightSendForm after several attempts — toolbar button not attached. The settings-drawer panel still works.');
-            return;
+function dialogParty(k = null) {
+    const st = getState();
+    const cur = k ? st.levels.party[k] : null;
+    if (k && !cur) return;
+    const names = [...Object.values(st.levels.foes).map((f) => f.name), ...Object.values(st.levels.alumni).map((a) => a.name)];
+    openForm({
+        title: cur ? `Set level: ${cur.name}` : 'Add party member',
+        intro: 'Party members fight beside you: the narrator is told to show them fighting at their level, they ease your combat rolls, and they earn their own XP and levels. A party is at most 6 members. A story can also add or remove members by itself.',
+        fields: [
+            { id: 'name', label: 'Name', type: 'text', required: true, readonly: !!cur, value: cur?.name ?? '', list: names, maxlength: 60, placeholder: 'e.g. Diana Noru' },
+            { id: 'level', label: 'Level (1–999)', type: 'number', required: true, min: LEVEL_MIN, max: LEVEL_MAX, value: cur?.level ?? st.levels.player.level, hint: 'Ranks: 1–10 weak · 11–30 trained · 31–55 veteran · 56–100 elite · 101–200 epic · 201–400 heroic · 401+ legendary / mythic.' },
+            { id: 'pct', label: 'XP into this level (%)', type: 'number', min: 0, max: 99, value: cur && cur.level < LEVEL_MAX ? Math.floor((cur.xp / needXp(cur.level)) * 100) : 0 },
+        ],
+        submit: cur ? 'Save' : 'Add to party',
+        live: (v) => (Number.isInteger(v.level) && v.level >= LEVEL_MIN && v.level <= LEVEL_MAX
+            ? `<b>Lv ${v.level} · ${esc(rankOf(v.level).name)}</b> <span class="ff5vst_muted">· ${esc(powerWord(st.levels.player.level, v.level))} next to you</span>` : ''),
+        onSubmit: (v) => {
+            if (!cur && Object.keys(st.levels.party).length >= PARTY_MAX && !st.levels.party[nk(v.name)]) return `The party is full (max ${PARTY_MAX}).`;
+            if (cur && v.level < cur.level && !confirm(`Lower ${cur.name}'s level from ${cur.level} to ${v.level}?`)) return 'Not saved: lowering a level needs your confirmation.';
+            saveMutation((s) => {
+                const id = `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+                const e = { id, atTurn: s.turn, target: nk(v.name), op: cur ? 'set' : 'join', name: v.name, level: v.level, xpPct: v.pct || 0 };
+                s.levelEdits[id] = e;
+                applyLevelEdit(s, e, s.turn);
+            });
+        },
+    });
+}
+
+function dialogFoe(k = null, ruleKey = null) {
+    const st = getState();
+    const cur = k ? st.levels.foes[k] : null;
+    if (k && !cur) return;
+    const rule = ruleKey ? st.levelCodex[ruleKey] : null;
+    if (ruleKey && !rule) return;
+    const found = rule || (cur ? codexFor(st.levelCodex, cur.name, cur.named) : null);
+    const entry = found && (rule || !found.word) ? found : null; // a rule is edited only from the rules list; a foe row edits its own exact entry
+    const editing = !!(cur || rule);
+    const names = Object.values(st.levels.foes).map((f) => f.name);
+    openForm({
+        title: rule ? `Level rule: ${rule.name}` : cur ? `Set level: ${cur.name}` : 'Set NPC level',
+        intro: 'Gives an NPC or monster a fixed level. It always beats the level the engine would pick, applies whenever the name appears (including past fights), and works before they appear in the story. A named foe that was already defeated never pays again. A <b>rule</b> sets the level of every unnamed foe whose name contains a word (all "goblin" kinds); named characters are never touched by a rule.',
+        fields: [
+            { id: 'name', label: 'Name or word', type: 'text', required: true, readonly: editing, value: rule?.name ?? cur?.name ?? '', list: names, placeholder: 'e.g. Archmage Vael, or a kind: goblin', hint: 'An exact name, or one word for a rule.' },
+            { id: 'scope', label: 'Applies to', type: 'select', options: [{ value: 'exact', label: 'this exact name (and its plural)' }, { value: 'word', label: 'a rule: every unnamed foe whose name contains this word' }], value: rule || entry?.word ? 'word' : 'exact' },
+            { id: 'level', label: 'Level (1–999)', type: 'number', required: true, min: LEVEL_MIN, max: LEVEL_MAX, value: entry ? entry.lo : (cur?.level ?? 50) },
+            { id: 'max', label: 'Max level (optional, makes a range)', type: 'number', min: LEVEL_MIN, max: LEVEL_MAX, value: entry && entry.hi > entry.lo ? entry.hi : '', hint: 'Leave empty for one exact level. With a range, each name gets a stable level inside it (a rule: each kind of foe).' },
+        ],
+        submit: editing ? 'Save' : 'Add',
+        live: (v) => (Number.isInteger(v.level) && v.level >= LEVEL_MIN && v.level <= LEVEL_MAX
+            ? `<b>Lv ${v.level} · ${esc(rankOf(v.level).name)}</b> <span class="ff5vst_muted">· ${esc(powerWord(st.levels.player.level, v.level))} next to you</span>` : ''),
+        onSubmit: (v) => {
+            if (v.max != null && v.max < v.level) return 'The max level must not be below the level.';
+            const word = v.scope === 'word';
+            if (word && norm(v.name).split(' ').length !== 1) return 'A rule needs a single word (for example "goblin").';
+            saveMutation((s) => {
+                const exact = cur ? codexKeyFor(s.levelCodex, cur.name, cur.named) : null;
+                const key = ruleKey || (word ? nk(itemKey(v.name)) : (exact && !s.levelCodex[exact]?.word ? exact : nk(v.name)));
+                s.levelCodex[key] = { name: v.name, lo: v.level, hi: v.max && v.max > v.level ? v.max : v.level, ...(word ? { word: true } : {}) };
+                syncCodex(s, s.levelCodex);
+            });
+        },
+    });
+}
+
+function dialogLevelSettings() {
+    const st = getState();
+    const cfg = levelCfg(st);
+    const PACES = [[0.5, '×0.5 slow'], [1, '×1 normal'], [2, '×2 fast'], [4, '×4 very fast']].map(([value, label]) => ({ value, label }));
+    openForm({
+        title: 'Level settings (this chat)',
+        intro: 'Pace multiplies all XP. Work (labor, crafting, training) fills the SAME XP bar as fighting, but can only supply this share of one level. Quests give no XP by themselves. Saving here makes this chat ignore the global defaults for these settings. Combat multipliers are under ⚔ Combat XP.',
+        fields: [
+            { id: 'pace', label: 'XP pace', type: 'select', options: PACES, value: PACES.some((o) => o.value === cfg.pace) ? cfg.pace : 1 },
+            { id: 'cap', label: 'Most of one level that work can supply (%)', type: 'number', required: true, min: 0, max: 20, value: Math.round(cfg.activityCap * 100), hint: 'Default 5. At 0, only fighting gives XP.' },
+            { id: 'share', label: 'Party XP share (%)', type: 'number', required: true, min: 0, max: 100, value: Math.round(cfg.partyShare * 100), hint: 'What an ally earns, as a share of the same fight at their own level. Default 60. At 0, allies do not level.' },
+            { id: 'dom', label: 'The level gap also affects', type: 'select', options: [{ value: 'combat', label: 'combat checks only' }, { value: 'wide', label: 'combat, stealth and physical checks' }], value: cfg.levelDomains, hint: 'Wide: sneaking past or grappling a much stronger foe gets harder and a much weaker one easier (−3 to +4, never automatic, no allies or crowding).' },
+            { id: 'lit', label: 'LitRPG mode', type: 'select', options: [{ value: 'off', label: 'off: the narrator never states levels or XP' }, { value: 'on', label: 'on: the narrator may mention levels and XP' }], value: cfg.numbersInProse ? 'on' : 'off', hint: 'Dice, targets and rolls are never shown either way.' },
+        ],
+        onSubmit: (v) => {
+            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), pace: Number(v.pace) || 1, activityCap: clamp(v.cap, 0, 20) / 100, partyShare: clamp(v.share, 0, 100) / 100, numbersInProse: v.lit === 'on', levelDomains: v.dom === 'wide' ? 'wide' : 'combat' }; });
+        },
+    });
+}
+
+/** Combat XP multipliers with a live preview of what they pay. */
+function dialogCombatXp() {
+    const st = getState();
+    const cfg = levelCfg(st);
+    const P = st.levels.player.level;
+    const pick = (pairs, cur, def) => (pairs.some(([v]) => Math.abs(v - cur) < 1e-9) ? cur : def);
+    const opts = (pairs) => pairs.map(([value, label]) => ({ value, label }));
+    const COMBAT = [[0.5, '×0.5'], [1, '×1 (normal)'], [1.5, '×1.5'], [2, '×2'], [3, '×3'], [5, '×5']];
+    const POWER = [[0, 'flat: a stronger foe pays no extra'], [0.8, 'gentle'], [1.2, 'normal (default)'], [1.6, 'steep'], [2, 'very steep']];
+    const MAXB = [[2, '×2'], [3, '×3'], [5, '×5'], [10, '×10 (default)'], [20, '×20'], [50, '×50']];
+    const CAP = [[0.25, '25% of a level'], [0.5, '50%'], [0.75, '75% (default)'], [1, '100%: one big fight can pay a whole level']];
+    const MINION = [[0.1, '×0.1'], [0.25, '×0.25 (default)'], [0.5, '×0.5'], [1, '×1']];
+    const ELITE = [[1.5, '×1.5'], [2.5, '×2.5 (default)'], [4, '×4'], [6, '×6']];
+    const BOSS = [[3, '×3'], [5, '×5 (default)'], [8, '×8'], [12, '×12'], [20, '×20']];
+    const PRESETS = [{ value: 'custom', label: 'custom: use the choices below' }, ...Object.entries(LEVEL_PRESETS).map(([value, p]) => ({ value, label: p.label }))];
+    const effective = (v) => {
+        const p = v.preset && v.preset !== 'custom' ? LEVEL_PRESETS[v.preset] : null;
+        return { ...cfg, combatMult: Number(p?.combatMult ?? v.cm), gapPower: Number(p?.gapPower ?? v.gp), gapMax: Number(p?.gapMax ?? v.gm), encounterCap: Number(p?.encounterCap ?? v.cap) };
+    };
+    openForm({
+        title: '⚔ Combat XP',
+        intro: 'How much a fight pays. A foe <b>stronger</b> than you pays more the bigger the gap (up to the maximum you pick); a foe <b>weaker</b> than you always pays less, and a trivial one nothing, so farming weak foes is never the best XP. Allies use the same settings at their own level. The table shows what ONE standard kill pays you at your level.',
+        fields: [
+            { id: 'preset', label: 'Preset', type: 'select', options: PRESETS, value: 'custom', hint: 'A preset replaces every choice below (and the work cap) when you save.' },
+            { id: 'cm', label: 'Combat XP multiplier', type: 'select', options: opts(COMBAT), value: pick(COMBAT, cfg.combatMult, 1), hint: 'Multiplies combat XP only. Pace (Level settings) multiplies everything.' },
+            { id: 'gp', label: 'Stronger-foe bonus: how steeply it grows with the gap', type: 'select', options: opts(POWER), value: pick(POWER, cfg.gapPower, 1.2) },
+            { id: 'gm', label: 'Stronger-foe bonus: maximum', type: 'select', options: opts(MAXB), value: pick(MAXB, cfg.gapMax, 10) },
+            { id: 'cap', label: 'Most one fight can pay', type: 'select', options: opts(CAP), value: pick(CAP, cfg.encounterCap, 0.75), hint: 'The ceiling that stops a single fight from skipping levels. At most one level-up happens per turn whatever you pick.' },
+            { id: 'mn', label: 'Minion payout', type: 'select', options: opts(MINION), value: pick(MINION, cfg.roleMult.minion, 0.25) },
+            { id: 'el', label: 'Elite payout', type: 'select', options: opts(ELITE), value: pick(ELITE, cfg.roleMult.elite, 2.5) },
+            { id: 'bs', label: 'Boss payout', type: 'select', options: opts(BOSS), value: pick(BOSS, cfg.roleMult.boss, 5) },
+        ],
+        submit: 'Save',
+        live: (v) => {
+            const e = effective(v);
+            const rows = payoutCurve(P, e).map((r) => `<div class="ff5vst_line">Foe Lv ${r.foeLevel} <span class="ff5vst_muted">(${r.foeLevel < P ? 'weaker' : r.foeLevel === P ? 'equal' : `${(r.foeLevel / P).toFixed(1)}× you`})</span>: ×${r.gap.toFixed(2)} → <b>${fmtN(r.xp)} XP</b> <span class="ff5vst_muted">(${(r.share * 100).toFixed(0)}% of a level${r.capped ? ', at the cap' : ''})</span></div>`).join('');
+            return `<b>One standard kill, you at Lv ${P}</b>${rows}`;
+        },
+        onSubmit: (v) => {
+            saveMutation((s) => {
+                const p = v.preset && v.preset !== 'custom' ? LEVEL_PRESETS[v.preset] : null;
+                const next = p
+                    ? Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'label'))
+                    : { combatMult: Number(v.cm), gapPower: Number(v.gp), gapMax: Number(v.gm), encounterCap: Number(v.cap), minionMult: Number(v.mn), eliteMult: Number(v.el), bossMult: Number(v.bs) };
+                s.settings.levels = { ...(s.settings.levels || {}), ...next };
+            });
+        },
+    });
+}
+
+/** What the dice would do in a made-up fight. Reads your real level and party, writes nothing. */
+function simHtml(s, v) {
+    const ok = (x) => Number.isInteger(x) && x >= LEVEL_MIN && x <= LEVEL_MAX;
+    if (!ok(v.you) || !ok(v.foe) || !Number.isInteger(v.count) || v.count < 1 || v.count > 6) return '';
+    const t = matchupTable(core(s), { you: v.you, foeLevel: v.foe, foeCount: v.count, dc: DIFFICULTY_DC[v.diff] ?? DIFFICULTY_DC.moderate, party: v.party !== 'alone' });
+    const pct = (x) => `${Math.round(x * 100)}%`;
+    const head = `<b>${t.foeCount} foe${t.foeCount > 1 ? 's' : ''} at Lv ${t.foeLevel} (${esc(rankOf(t.foeLevel).name)})</b>${t.odds ? ` · your side: <b>${esc(t.odds.word)}</b>` : ''}`;
+    const rows = t.rows.map((r) => {
+        const m = r.mine;
+        const mine = m.auto === 'win'
+            ? '<b style="color:#a6e3a1">automatic success</b> (foe is more than 50% below this level)'
+            : `needs ${m.need} · <b>${pct(m.chance)}</b> to succeed${m.lvl ? ` <span class="ff5vst_muted">(level ${sg(m.lvl.lvlShift)}${m.lvl.support ? `, allies ${sg(m.lvl.support)}` : ''}${m.lvl.outnumber ? `, outnumbered ${sg(m.lvl.outnumber)}` : ''})</span>` : ''}`;
+        const foe = r.foe.auto === 'fail'
+            ? '<b style="color:#a6e3a1">cannot hurt them</b> (automatic failure)'
+            : `hits <b>${pct(r.foe.chance)}</b> of the time (never an automatic win, never lethal)`;
+        const xp = r.xp.all > 0
+            ? `<span style="color:#f9e2af">+${fmtN(r.xp.one)} XP per kill${t.foeCount > 1 ? `, ${fmtN(r.xp.all)} for all ${t.foeCount} (repeat kills pay less)` : ''}</span> <span class="ff5vst_muted">(${(r.xp.share * 100).toFixed(1)}% of a level)</span>`
+            : '<span class="ff5vst_muted">no XP: far too weak to learn from</span>';
+        return `<div class="ff5vst_line"><b>${esc(r.name === 'you' ? 'You' : r.name)}</b> Lv ${r.level}: ${mine}<br><span class="ff5vst_muted">↳ the foe vs ${esc(r.name === 'you' ? 'you' : r.name)}: ${foe}</span><br>${xp}</div>`;
+    }).join('');
+    return `${head}${rows}`;
+}
+
+function dialogSim() {
+    const st = getState();
+    const DIFFS = ['easy', 'moderate', 'hard', 'impossible'].map((value) => ({ value, label: `${value} (base target ${DIFFICULTY_DC[value]})` }));
+    openForm({
+        title: '🧪 Fight simulator',
+        intro: 'Try the level rules without touching your chat. Change the numbers and read how a combat roll would be resolved. A foe more than 50% below the actor\'s level is an automatic win for your side; a foe is never given an automatic win. Your real level and party are the starting values; nothing is saved.',
+        fields: [
+            { id: 'you', label: 'Your level', type: 'number', required: true, min: LEVEL_MIN, max: LEVEL_MAX, value: st.levels.player.level },
+            { id: 'foe', label: 'Foe level', type: 'number', required: true, min: LEVEL_MIN, max: LEVEL_MAX, value: 16 },
+            { id: 'count', label: 'Number of foes (1–6)', type: 'number', required: true, min: 1, max: 6, value: 1 },
+            { id: 'diff', label: 'Difficulty of the action', type: 'select', options: DIFFS, value: 'moderate' },
+            { id: 'party', label: 'Your party', type: 'select', options: [{ value: 'with', label: `with my party (${Object.keys(st.levels.party).length} member${Object.keys(st.levels.party).length === 1 ? '' : 's'})` }, { value: 'alone', label: 'alone' }], value: 'with' },
+        ],
+        submit: 'Close',
+        live: (v) => simHtml(st, v),
+        onSubmit: () => {},
+    });
+}
+
+function bindPanelActions() {
+    // 'toggle' doesn't bubble: capture it
+    document.getElementById('ff5vst_panel').addEventListener('toggle', (e) => {
+        const d = e.target;
+        if (d?.classList?.contains('ff5vst_sec')) { const id = d.dataset.sec; if (d.open) closedSecs.delete(id); else closedSecs.add(id); }
+    }, true);
+
+    $('#ff5vst_panel').on('change', 'input[data-mod]', function () {
+        const m = $(this).data('mod');
+        const on = this.checked;
+        saveMutation((st) => { st.settings.modules[m] = on; });
+        if (m === 'levels' && on && !getState().levels.initialized) {
+            saveMutation((st) => { st.levels.initialized = true; });
+            dialogPlayerLevel({ first: true });
         }
-        setTimeout(() => injectToolbarButton(attemptsLeft - 1), 500);
+    });
+
+    const levelsPrompt = () => { const st = getState(); if (st.settings.modules.levels === true && !st.levels.initialized) { saveMutation((x) => { x.levels.initialized = true; }); dialogPlayerLevel({ first: true }); } };
+    const setDice = (on) => { getSettings().rollsEnabled = on; saveSettingsDebounced(); $('#ff5vst_s_rolls').prop('checked', on); };
+    $('#ff5vst_panel').on('change', 'input[data-ui]', function () {
+        const k = $(this).data('ui');
+        const on = this.checked;
+        if (k === 'dice') { setDice(on); inject(); renderPanel(); decorateAll(); } else if (k === 'events') { setUi({ events: on }); renderPanel(); decorateAll(); }
+    });
+    $('#ff5vst_panel').on('click', '[data-preset]', function () {
+        const name = String($(this).data('preset'));
+        saveMutation((st) => { Object.assign(st.settings.modules, presetModules(name)); });
+        levelsPrompt();
+        decorateAll();
+    });
+    $('#ff5vst_panel').on('click', '[data-modall]', function () {
+        const on = $(this).data('modall') === 'on';
+        if (!on && diceOn() && !confirm('Disable all also turns the Dice system off. That is a setting for ALL chats. Continue?')) return;
+        setDice(on);
+        setUi({ events: on });
+        saveMutation((st) => { Object.assign(st.settings.modules, allModules(on)); });
+        if (on) levelsPrompt();
+        decorateAll();
+    });
+    $('#ff5vst_panel').on('click', '[data-msgblock]', function () { setUi({ msgBlock: String($(this).data('msgblock')) }); renderPanel(); decorateAll(); });
+
+    $('#ff5vst_panel').on('click', '[data-act]', function () {
+        const act = $(this).data('act');
+        const k = $(this).data('k');
+        const i = Number($(this).data('i'));
+        const t = $(this).data('t');
+        switch (act) {
+            case 'bond-set': dialogBond(k); break;
+            case 'bond-clear': saveMutation((s) => { s.bonds[k].grudge = 0; hist(s.bonds[k], s.turn, 'manual', 'grudge cleared'); }); break;
+            case 'bond-lock': saveMutation((s) => { s.bonds[k].locked = !s.bonds[k].locked; }); break;
+            case 'bond-del': if (confirm('Remove this NPC bond entry?')) saveMutation((s) => { delete s.bonds[k]; }); break;
+            case 'inv-add': dialogInv(t); break;
+            case 'inv-edit': dialogInv(t, i); break;
+            case 'inv-del-items': case 'inv-del-titles': case 'inv-del-skills': case 'inv-del-status':
+                saveMutation((s) => { s.inventory[act.slice('inv-del-'.length)].splice(i, 1); });
+                break;
+            case 'note-add': dialogNote(); break;
+            case 'note-edit': dialogNote(i); break;
+            case 'note-del': saveMutation((s) => { s.gmNotebook.splice(i, 1); }); break;
+            case 'agenda-del': saveMutation((s) => { delete s.agendas[k]; }); break;
+            case 'loc-del': saveMutation((s) => { delete s.npcLocations[k]; }); break;
+            case 'faction-del': saveMutation((s) => { delete s.factions[k]; }); break;
+            case 'quest-del': saveMutation((s) => { s.quests.splice(i, 1); }); break;
+            case 'loc-set': dialogLocation(); break;
+            case 'loc-edit': dialogLocation(k); break;
+            case 'phys-set': dialogScene(); break;
+            case 'lvl-set': dialogPlayerLevel(); break;
+            case 'lvl-cfg': dialogLevelSettings(); break;
+            case 'lvl-sim': dialogSim(); break;
+            case 'lvl-xp': dialogCombatXp(); break;
+            case 'party-add': dialogParty(); break;
+            case 'party-away': saveMutation((s) => { const m = s.levels.party[String(k)]; if (!m) return; const id = `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`; const e = { id, atTurn: s.turn, target: String(k), op: m.away ? 'back' : 'away', name: m.name }; s.levelEdits[id] = e; applyLevelEdit(s, e, s.turn); }); break;
+            case 'rule-edit': dialogFoe(null, String(k)); break;
+            case 'rule-del': saveMutation((s) => { delete s.levelCodex[String(k)]; syncCodex(s, s.levelCodex); }); break;
+            case 'party-edit': dialogParty(String(k)); break;
+            case 'party-del': saveMutation((s) => { const m = s.levels.party[String(k)]; if (!m) return; const id = `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`; const e = { id, atTurn: s.turn, target: String(k), op: 'leave', name: m.name }; s.levelEdits[id] = e; applyLevelEdit(s, e, s.turn); }); break;
+            case 'foe-add': dialogFoe(); break;
+            case 'foe-edit': dialogFoe(String(k)); break;
+            case 'foe-del': saveMutation((s) => { const f = s.levels.foes[String(k)]; const ck = f && codexKeyFor(s.levelCodex, f.name, f.named); if (ck && !s.levelCodex[ck].word) delete s.levelCodex[ck]; syncCodex(s, s.levelCodex); }); break;
+            case 'edit-del': saveMutation((s) => { delete s.levelEdits[String(k)]; delete s.levels.applied[String(k)]; }); break;
+            default: break;
+        }
+    });
+
+    $('#ff5vst_panel').on('click', '.ff5vst_close', () => togglePanel(false));
+    $('#ff5vst_rebuild').on('click', () => { if (confirm('Rebuild all state by replaying this chat from cached extractions?\n\nManual edits to bonds, items and similar are lost. Your level edits, party changes and fixed NPC levels are kept.\nChanging the XP pace, work cap or party share and then rebuilding can change old results: use Export first if unsure.')) { rebuildFrom(0); toastr?.success('State rebuilt'); } });
+    $('#ff5vst_backfill').on('click', backfill);
+    $('#ff5vst_reextract').on('click', () => reextract(lastCommittableIndex()));
+    $('#ff5vst_export').on('click', exportState);
+    $('#ff5vst_import').on('click', () => $('#ff5vst_file').trigger('click'));
+    $('#ff5vst_file').on('change', importState);
+    $('#ff5vst_reset').on('click', () => { if (confirm('Reset all tracked state for this chat?')) { const st = getState(); putState({ ...emptyState(st.settings), ...keepStores(st, 'snapshots', 'levelEdits', 'levelCodex') }); inject(); renderPanel(); decorateAll(); } });
+
+    // per-message "Run extractor" buttons live in the chat, not the panel
+    $(document).on('click', '.ff5vst_retry', function (e) {
+        e.preventDefault(); e.stopPropagation();
+        reextract(Number($(this).data('i')));
+    });
+}
+
+/** The object an export file holds: the tracker state without the per-message stores, plus the user's level edits and fixed NPC levels. */
+export function buildExport(full) {
+    return { ...core(full), levelEdits: jclone(full.levelEdits || {}), levelCodex: jclone(full.levelCodex || {}) };
+}
+
+/**
+ * Turns a parsed export file into a state (throws when it is not one).
+ * An import has no per-message snapshots, and with none a swipe or a deleted message finds nothing to roll back to and WIPES the state.
+ * So a BASELINE snapshot is stored at key -1, below every message (the reconcile loop starts at message 0, so it is never mistaken for an edited one).
+ */
+export function readImport(obj) {
+    if (!obj || typeof obj.turn !== 'number') throw new Error('not a VST state file');
+    const next = fillDefaults(Object.assign(emptyState(), obj, Object.fromEntries(STORES.map((k) => [k, {}])), { lastProcessedMesId: null, version: STATE_VERSION }));
+    next.levelEdits = isObj(obj.levelEdits) ? obj.levelEdits : {};
+    next.levelCodex = isObj(obj.levelCodex) ? obj.levelCodex : {};
+    next.snapshots[-1] = { h: null, s: core(next) };
+    return next;
+}
+
+function exportState() {
+    const full = getState();
+    const st = buildExport(full);
+    const blob = new Blob([JSON.stringify(st, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `ff5-vst-state-turn${st.turn}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function importState(e) {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    const r = new FileReader();
+    r.onload = () => {
+        try {
+            const next = readImport(JSON.parse(String(r.result)));
+            putState(next); inject(); renderPanel(); decorateAll();
+            toastr?.success('State imported');
+        } catch (err) { toastr?.error('Import failed: ' + err.message); }
+    };
+    r.readAsText(f);
+    e.target.value = '';
+}
+
+function applyPanelPos() {
+    const pos = getSettings().floatingPanelPos;
+    const $p = $('#ff5vst_panel');
+    $p.css({ top: pos.top ?? 80, width: pos.width ?? 380, height: pos.height ?? 560 });
+    if (pos.left != null) $p.css({ left: pos.left, right: 'auto' }); else $p.css({ right: 20, left: 'auto' });
+}
+
+function savePanelPos() {
+    const $p = $('#ff5vst_panel');
+    const off = $p.offset();
+    const cfg = getSettings();
+    cfg.floatingPanelPos = { top: Math.max(0, off.top - $(window).scrollTop()), left: Math.max(0, off.left), width: $p.outerWidth(), height: $p.outerHeight() };
+    saveSettingsDebounced();
+}
+
+function togglePanel(force) {
+    const $p = $('#ff5vst_panel');
+    const open = typeof force === 'boolean' ? force : !$p.hasClass('open');
+    $p.toggleClass('open', open);
+    getSettings().panelOpen = open;
+    saveSettingsDebounced();
+    if (open) { applyPanelPos(); renderPanel(); }
+}
+
+function buildPanel() {
+    if ($('#ff5vst_panel').length) return;
+    $('body').append(`<div id="ff5vst_panel">
+<div class="ff5vst_head"><span>🎬 FF5 Verified State</span><span class="ff5vst_close">✕</span></div>
+<div class="ff5vst_status"></div>
+<div class="ff5vst_content"></div>
+<div class="ff5vst_foot">
+<button class="ff5vst_btn_s" id="ff5vst_reextract" title="Re-run the extractor on the latest AI message">↻ Re-extract last</button>
+<button class="ff5vst_btn_s" id="ff5vst_backfill" title="Run the extractor over the whole chat (fills gaps, then rebuilds)">Backfill chat</button>
+<button class="ff5vst_btn_s" id="ff5vst_rebuild" title="Replay the chat from cached extractions (no API calls)">Rebuild</button>
+<button class="ff5vst_btn_s" id="ff5vst_export">Export</button>
+<button class="ff5vst_btn_s" id="ff5vst_import">Import</button>
+<button class="ff5vst_btn_s" id="ff5vst_reset">Reset</button>
+<input type="file" id="ff5vst_file" accept="application/json" style="display:none">
+</div></div>`);
+    // drag
+    let drag = null;
+    $('#ff5vst_panel .ff5vst_head').on('pointerdown', (e) => {
+        if ($(e.target).hasClass('ff5vst_close')) return;
+        const off = $('#ff5vst_panel').offset();
+        drag = { dx: e.clientX - off.left, dy: e.clientY - off.top };
+        e.currentTarget.setPointerCapture(e.pointerId);
+    }).on('pointermove', (e) => {
+        if (!drag) return;
+        $('#ff5vst_panel').css({ left: clamp(e.clientX - drag.dx, 0, window.innerWidth - 60), top: clamp(e.clientY - drag.dy, 0, window.innerHeight - 40), right: 'auto' });
+    }).on('pointerup pointercancel', () => { if (drag) { drag = null; savePanelPos(); } });
+    if (typeof ResizeObserver !== 'undefined') {
+        let t;
+        new ResizeObserver(() => { clearTimeout(t); t = setTimeout(() => { if ($('#ff5vst_panel').hasClass('open')) savePanelPos(); }, 400); }).observe(document.getElementById('ff5vst_panel'));
+    }
+    bindPanelActions();
+}
+
+function injectToolbarButton(attempt = 0) {
+    if ($('#ff5vst_btn').length) return;
+    const host = $('#rightSendForm');
+    if (!host.length) {
+        if (attempt < 20) setTimeout(() => injectToolbarButton(attempt + 1), 500);
         return;
     }
-    const $btn = $('<div id="crt_toggle_button" class="fa-solid fa-address-card interactable" title="Character Registry"></div>');
-    $target.prepend($btn);
+    host.append('<div id="ff5vst_btn" class="fa-solid fa-scroll interactable" title="FF5 Verified State" tabindex="0"></div>');
+    $('#ff5vst_btn').on('click', () => togglePanel());
 }
 
-// ---------------------------------------------------------------------------
-// Bootstrap
-// ---------------------------------------------------------------------------
+function profileOptionsHtml(selected) {
+    const profiles = extension_settings.connectionManager?.profiles || [];
+    const opts = profiles.map((p) => `<option value="${esc(p.id)}" ${p.id === selected ? 'selected' : ''}>${esc(p.name || p.id)}</option>`).join('');
+    const missing = selected && !profiles.some((p) => p.id === selected) ? `<option value="${esc(selected)}" selected>(missing profile)</option>` : '';
+    return `<option value="" ${selected ? '' : 'selected'}>Current connection (main API)</option>${opts}${missing}`;
+}
 
+function buildSettingsUi() {
+    if ($('.ff5vst_settings').length) return;
+    const cfg = getSettings();
+    const html = `<div class="ff5vst_settings"><div class="inline-drawer">
+<div class="inline-drawer-toggle inline-drawer-header"><b>FF5 Verified State Tracker</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
+<div class="inline-drawer-content">
+<label><input type="checkbox" id="ff5vst_s_enabled" ${cfg.enabled ? 'checked' : ''}> Enabled</label>
+<label title="A judge call lists the checks the next reply needs (your action + up to 2 NPC actions), JS rolls the dice and the narrator is told the outcomes up front. Off: no extra call, no dice, and every dice-related field is hidden."><input type="checkbox" id="ff5vst_s_rolls" ${cfg.rollsEnabled ? 'checked' : ''}> Dice system (pre-rolled outcomes)</label>
+<label><input type="checkbox" id="ff5vst_s_msgui" ${cfg.perMessageUi ? 'checked' : ''}> Per-message state block (collapsed)</label>
+<label><input type="checkbox" id="ff5vst_s_strip" ${cfg.stripStray ? 'checked' : ''}> Remove state blocks the main model writes anyway</label>
+<label><input type="checkbox" id="ff5vst_s_wait" ${cfg.waitBeforeSend ? 'checked' : ''}> Hold the next generation until the extractor commits</label>
+<hr>
+<b>Extractor (separate call)</b>
+<label>Connection profile <select id="ff5vst_s_profile" class="text_pole">${profileOptionsHtml(cfg.profileId)}</select></label>
+<div class="ff5vst_muted">Tip: use a profile with a low-temperature preset and no repetition penalties. The "current connection" inherits your creative sampler settings.</div>
+<label>Temperature (profile only) <input type="number" id="ff5vst_s_temp" min="0" max="1.5" step="0.05" value="${cfg.temperature}"></label>
+<label>Max response tokens <input type="number" id="ff5vst_s_maxtok" min="300" max="8000" step="100" value="${cfg.maxTokens}"></label>
+<label>Retries after a bad answer <input type="number" id="ff5vst_s_retries" min="0" max="3" value="${cfg.retries}"></label>
+<label>Earlier replies as context <input type="number" id="ff5vst_s_ctxn" min="0" max="3" value="${cfg.contextMessages}"></label>
+<label>Timeout (seconds) <input type="number" id="ff5vst_s_timeout" min="20" max="600" value="${cfg.timeoutSec}"></label>
+<label><input type="checkbox" id="ff5vst_s_schema" ${cfg.useSchema ? 'checked' : ''}> Request strict JSON-schema output (current connection; needs backend support)</label>
+<hr>
+<b>RPG level defaults</b> <span class="ff5vst_muted">(chats that never saved their own level settings)</span>
+<label>XP pace <select id="ff5vst_s_lv_pace" class="text_pole">${[[0.5, '×0.5 slow'], [1, '×1 normal'], [2, '×2 fast'], [4, '×4 very fast']].map(([v, l]) => `<option value="${v}" ${Number(cfg.levelDefaults?.pace) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+<label>Work XP cap per level (%) <input type="number" id="ff5vst_s_lv_cap" min="0" max="20" value="${Math.round((cfg.levelDefaults?.activityCap ?? 0.05) * 100)}"></label>
+<label>Party XP share (%) <input type="number" id="ff5vst_s_lv_share" min="0" max="100" value="${Math.round((cfg.levelDefaults?.partyShare ?? 0.6) * 100)}"></label>
+<label><input type="checkbox" id="ff5vst_s_lv_lit" ${cfg.levelDefaults?.numbersInProse ? 'checked' : ''}> LitRPG mode: the narrator may mention levels and XP</label>
+<label>Combat XP multiplier <select id="ff5vst_s_lv_cm" class="text_pole">${[[0.5, '×0.5'], [1, '×1 (normal)'], [1.5, '×1.5'], [2, '×2'], [3, '×3'], [5, '×5']].map(([v, l]) => `<option value="${v}" ${Number(cfg.levelDefaults?.combatMult ?? 1) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+<label>Stronger-foe bonus <select id="ff5vst_s_lv_gp" class="text_pole">${[[0, 'flat'], [0.8, 'gentle'], [1.2, 'normal'], [1.6, 'steep'], [2, 'very steep']].map(([v, l]) => `<option value="${v}" ${Number(cfg.levelDefaults?.gapPower ?? 1.2) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+<label>Stronger-foe bonus maximum <select id="ff5vst_s_lv_gm" class="text_pole">${[2, 3, 5, 10, 20, 50].map((v) => `<option value="${v}" ${Number(cfg.levelDefaults?.gapMax ?? 10) === v ? 'selected' : ''}>×${v}</option>`).join('')}</select></label>
+<hr>
+<label>Injection depth <input type="number" id="ff5vst_s_depth" min="0" max="4" value="${cfg.injectionDepth}"></label>
+<label>Snapshot limit <input type="number" id="ff5vst_s_snap" min="5" max="500" value="${cfg.snapshotLimit}"></label>
+<button class="menu_button" id="ff5vst_s_open">Open state panel</button>
+</div></div></div>`;
+    $('#extensions_settings2').append(html);
+    const num = (id, key, lo, hi, def, float) => $(id).on('change', function () {
+        const v = float ? parseFloat(this.value) : parseInt(this.value, 10);
+        cfg[key] = clamp(Number.isFinite(v) ? v : def, lo, hi);
+        saveSettingsDebounced();
+    });
+    $('#ff5vst_s_enabled').on('change', function () { cfg.enabled = this.checked; saveSettingsDebounced(); inject(); decorateAll(); });
+    $('#ff5vst_s_rolls').on('change', function () { cfg.rollsEnabled = this.checked; saveSettingsDebounced(); inject(); renderPanel(); decorateAll(); });
+    $('#ff5vst_s_msgui').on('change', function () { cfg.perMessageUi = this.checked; saveSettingsDebounced(); decorateAll(); });
+    $('#ff5vst_s_strip').on('change', function () { cfg.stripStray = this.checked; saveSettingsDebounced(); });
+    $('#ff5vst_s_wait').on('change', function () { cfg.waitBeforeSend = this.checked; saveSettingsDebounced(); });
+    $('#ff5vst_s_schema').on('change', function () { cfg.useSchema = this.checked; saveSettingsDebounced(); });
+    $('#ff5vst_s_profile').on('change', function () { cfg.profileId = String(this.value || ''); saveSettingsDebounced(); });
+    $('.ff5vst_settings .inline-drawer-toggle').on('click', () => $('#ff5vst_s_profile').html(profileOptionsHtml(cfg.profileId)));
+    num('#ff5vst_s_temp', 'temperature', 0, 1.5, 0.2, true);
+    num('#ff5vst_s_maxtok', 'maxTokens', 300, 8000, 1600);
+    num('#ff5vst_s_retries', 'retries', 0, 3, 1);
+    num('#ff5vst_s_ctxn', 'contextMessages', 0, 3, 1);
+    num('#ff5vst_s_timeout', 'timeoutSec', 20, 600, 150);
+    $('#ff5vst_s_depth').on('change', function () { cfg.injectionDepth = clamp(parseInt(this.value, 10) || 0, 0, 4); saveSettingsDebounced(); inject(); });
+    $('#ff5vst_s_snap').on('change', function () { cfg.snapshotLimit = clamp(parseInt(this.value, 10) || 60, 5, 500); saveSettingsDebounced(); });
+    $('#ff5vst_s_open').on('click', () => togglePanel(true));
+    const lvd = () => (cfg.levelDefaults = { ...DEFAULT_SETTINGS.levelDefaults, ...(cfg.levelDefaults || {}) });
+    $('#ff5vst_s_lv_pace').on('change', function () { lvd().pace = Number(this.value) || 1; saveSettingsDebounced(); inject(); });
+    $('#ff5vst_s_lv_cap').on('change', function () { lvd().activityCap = clamp(parseInt(this.value, 10) || 0, 0, 20) / 100; saveSettingsDebounced(); });
+    $('#ff5vst_s_lv_share').on('change', function () { lvd().partyShare = clamp(parseInt(this.value, 10) || 0, 0, 100) / 100; saveSettingsDebounced(); });
+    $('#ff5vst_s_lv_lit').on('change', function () { lvd().numbersInProse = this.checked; saveSettingsDebounced(); inject(); });
+    $('#ff5vst_s_lv_cm').on('change', function () { lvd().combatMult = Number(this.value) || 1; saveSettingsDebounced(); });
+    $('#ff5vst_s_lv_gp').on('change', function () { lvd().gapPower = Number(this.value) || 0; saveSettingsDebounced(); });
+    $('#ff5vst_s_lv_gm').on('change', function () { lvd().gapMax = Number(this.value) || 10; saveSettingsDebounced(); });
+}
+
+/* ------------------------------------------------------------------ */
+/* Events                                                              */
+/* ------------------------------------------------------------------ */
+
+function onChatChanged() {
+    closeForm();
+    msgStatus.clear();
+    getState();
+    inject();
+    renderPanel();
+    setTimeout(decorateAll, 600);
+}
+
+function wireEvents() {
+    // NOTE: handlers must not return a promise, or SillyTavern would wait for the extractor before finishing the message.
+    const on = (ev, fn) => {
+        if (!ev) { console.warn('[VST] unknown event name, handler not registered'); return; }
+        eventSource.on(ev, (...a) => { try { fn(...a); } catch (e) { console.error('[VST] handler error', e); } });
+    };
+
+    on(event_types.MESSAGE_RECEIVED, (id, type) => {
+        if (!getSettings().enabled || type === 'impersonate' || type === 'quiet') return;
+        queueMessage(Number(id));
+    });
+    on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => decorateMessage(Number(id)));
+    on(event_types.MESSAGE_SWIPED, (id) => {
+        if (!getSettings().enabled) return;
+        const idx = Number(id);
+        restoreBefore(idx);
+        inject(); renderPanel(); decorateAll();
+        // Navigating to an existing swipe emits no generation: recommit it (a cache hit costs no API call).
+        setTimeout(() => {
+            if (genActive > 0) return;
+            if (!getState().snapshots[idx] && isCommittable(getContext().chat?.[idx], idx)) queueMessage(idx);
+        }, 800);
+    });
+    on(event_types.MESSAGE_EDITED, (id) => {
+        if (!getSettings().enabled) return;
+        const idx = Number(id);
+        const msg = getContext().chat?.[idx];
+        if (!isCommittable(msg, idx)) return;
+        // A typo fix rarely changes the facts: carry the old extraction over to the new text (the user can still re-run it).
+        const st = getState();
+        const old = st.snapshots[idx];
+        const nh = msgHash(msg.mes);
+        if (old && old.h !== nh && st.cache[old.h] && !st.cache[nh]) { st.cache[nh] = jclone(st.cache[old.h]); putState(st); }
+        rebuildFrom(idx);
+    });
+    on(event_types.MESSAGE_DELETED, () => { if (getSettings().enabled) reconcileAfterDelete(); });
+    on(event_types.CHAT_CHANGED, onChatChanged);
+    on(event_types.GENERATION_STARTED, (type, params, dry) => { Object.assign(genStart, { seen: true, dry: !!dry, fresh: !dry }); if (!dry) genActive++; });
+    on(event_types.GENERATION_ENDED, () => { genActive = 0; });
+    on(event_types.GENERATION_STOPPED, () => { genActive = 0; });
+
+    // Keep machine blocks out of the prompt (chat completion + text completion).
+    on(event_types.CHAT_COMPLETION_PROMPT_READY, (data) => {
+        if (!getSettings().enabled || !data || data.dryRun) return;
+        for (const m of data.chat || []) {
+            if (typeof m.content === 'string') m.content = stripBlocks(m.content);
+            else if (Array.isArray(m.content)) for (const p of m.content) if (p?.type === 'text' && typeof p.text === 'string') p.text = stripBlocks(p.text);
+        }
+    });
+    on(event_types.GENERATE_AFTER_COMBINE_PROMPTS, (data) => {
+        if (getSettings().enabled && data && typeof data.prompt === 'string') data.prompt = stripBlocks(data.prompt);
+    });
+}
+
+let initialized = false;
 export async function init() {
-    const settings = getSettings();
-
-    $('#extensions_settings2').append(settingsPanelHtml());
-    $('body').append(floatingPanelHtml());
-
-    if (settings.floatingPanelPos) {
-        $('#crt_floating_panel').css({
-            top: `${settings.floatingPanelPos.top}px`,
-            left: `${settings.floatingPanelPos.left}px`,
-        });
-    }
-    $('#crt_floating_panel').toggle(!!settings.floatingPanelOpen);
-
+    if (initialized || !$) return;
+    initialized = true;
+    getSettings();
+    buildSettingsUi();
+    buildPanel();
     injectToolbarButton();
-    makeFloatingPanelDraggable();
-    bindEntityListEvents();
-    renderEntityList();
-    updateInjection();
-
-    eventSource.on(event_types.CHAT_CHANGED, () => {
-        setStatus('', 'info');
-        renderEntityList();
-        updateInjection();
-    });
-
-    eventSource.on(event_types.MESSAGE_RECEIVED, () => {
-        renderEntityList();
-        checkAutoExtract();
-    });
-
-    eventSource.on(event_types.GENERATION_STARTED, (type) => {
-        // "quiet" covers background calls — ours (extraction) and anyone
-        // else's. None of those are what this guard needs to protect
-        // against; only real foreground chat generation counts.
-        if (type === 'quiet') return;
-        mainGenerationActive = true;
-        mainGenerationStartedAt = Date.now();
-    });
-    eventSource.on(event_types.GENERATION_ENDED, () => {
-        mainGenerationActive = false;
-    });
-    eventSource.on(event_types.GENERATION_STOPPED, () => {
-        mainGenerationActive = false;
-    });
+    bindRollButtons();
+    wireEvents();
+    onChatChanged();
+    if (getSettings().panelOpen) togglePanel(true);
+    console.log('[VST] FF5 Verified State Tracker ready');
 }
+
+if ($) $(() => { init(); });

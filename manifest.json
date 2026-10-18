@@ -1,14 +1,16 @@
 {
-    "display_name": "Character Registry Tracker",
+    "display_name": "FF5 Verified State Tracker",
     "loading_order": 20,
     "requires": [],
     "optional": [],
     "js": "index.js",
     "css": "style.css",
     "author": "D",
-    "version": "0.9.0",
-    "homePage": "https://github.com/",
+    "version": "0.16.0",
+    "homePage": "",
+    "auto_update": false,
     "hooks": {
         "activate": "init"
-    }
+    },
+    "generate_interceptor": "ff5vstInterceptor"
 }
