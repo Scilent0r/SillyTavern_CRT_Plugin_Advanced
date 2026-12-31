@@ -1,0 +1,2215 @@
+[
+ {
+  "id": "M1",
+  "what": "level edits are not kept in a side store",
+  "old": "'dismissed', 'levelEdits', 'levelCodex', 'levelDisguise', 'aliases', 'ignored'];",
+  "new": "'dismissed', 'levelCodex', 'levelDisguise', 'aliases', 'ignored'];"
+ },
+ {
+  "id": "M2",
+  "what": "a defeat needs no kill verb in the reply",
+  "old": "if (!foeNear(narr, name, KILL_RE))",
+  "new": "if (false)"
+ },
+ {
+  "id": "M3",
+  "what": "work XP has no cap",
+  "old": "const room = Math.floor(cfg.activityCap * need - p.activityXp);",
+  "new": "const room = 1e9;"
+ },
+ {
+  "id": "M5",
+  "what": "the level system is ON by default for old chats",
+  "old": "st.settings.modules[m] = !OPT_IN.includes(m);",
+  "new": "st.settings.modules[m] = true;"
+ },
+ {
+  "id": "M6",
+  "what": "the level regression guard is disabled",
+  "old": "if (levelsRegressed(safe, s.levels)) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "M8",
+  "what": "quest completion pays XP",
+  "old": "    // 5. activities (manual labor",
+  "new": "    for (const m of markers) if (m.key === 'QUEST' && /complet/i.test(m.args[1] || '')) add(p, Math.floor(need * 0.1));\n    // 5. activities (manual labor"
+ },
+ {
+  "id": "N1",
+  "what": "no automatic win for your side vs a far weaker foe",
+  "old": "if (friendActs && D < AUTO_GAP * A) { out.auto = 'win'; return out; }",
+  "new": "if (false) { out.auto = 'win'; return out; }"
+ },
+ {
+  "id": "N2",
+  "what": "a foe gets an uncapped ease from a level gap",
+  "old": "out.shift = clamp(base, -FOE_EASE_MAX, 6);",
+  "new": "out.shift = base;"
+ },
+ {
+  "id": "N3",
+  "what": "a far stronger foe gets an automatic WIN",
+  "old": "if (!friendActs && A < AUTO_GAP * D) { out.auto = 'fail'; return out; }",
+  "new": "if (!friendActs && A > 2 * D) { out.auto = 'win'; return out; }"
+ },
+ {
+  "id": "N4",
+  "what": "allies give no support",
+  "old": "out.support = allies.length ? -Math.min(SUPPORT_MAX, allies.length) : 0;",
+  "new": "out.support = 0;"
+ },
+ {
+  "id": "N5",
+  "what": "trivial foes count as crowding",
+  "old": "engagedFoes(s).filter((f) => f.level >= AUTO_GAP * A)",
+  "new": "engagedFoes(s)"
+ },
+ {
+  "id": "N6",
+  "what": "allies earn XP without appearing in the reply",
+  "old": "filter(([, m]) => !m.away && mentioned(narr, m.name))",
+  "new": "filter(([, m]) => !m.away)"
+ },
+ {
+  "id": "N7",
+  "what": "edits made after a turn are not applied at its end",
+  "old": "    applyPendingEdits(s, c.levelEdits, turn, events);\n    return result;",
+  "new": "    return result;"
+ },
+ {
+  "id": "N8",
+  "what": "a restore does not re-apply pending edits",
+  "old": "if (next.settings?.modules?.levels === true) { applyPendingEdits(next, next.levelEdits, next.turn); syncDisguise(next, next.levelDisguise); }",
+  "new": "if (next.settings?.modules?.levels === true) { syncDisguise(next, next.levelDisguise); }"
+ },
+ {
+  "id": "N9",
+  "what": "the judge's ranks never reach the dice",
+  "old": "who: c.who, actorRank: c.actorRank, targetRank: c.targetRank,",
+  "new": "who: c.who,"
+ },
+ {
+  "id": "N10",
+  "what": "allies never level up",
+  "old": "for (const a of Object.values(L.party)) if (acc.has(a)) settle(a, false);",
+  "new": ""
+ },
+ {
+  "id": "S1",
+  "what": "a word rule also hits named characters",
+  "old": "    if (!named) {\n        for (const tok of norm(name)",
+  "new": "    if (true) {\n        for (const tok of norm(name)"
+ },
+ {
+  "id": "S2",
+  "what": "a word rule creates a placeholder foe",
+  "old": "if (!c?.name || c.word) continue;",
+  "new": "if (!c?.name) continue;"
+ },
+ {
+  "id": "S4",
+  "what": "the global default beats the chat's own setting",
+  "old": "const raw = { ...g, ...(s?.settings?.levels || {}) };",
+  "new": "const raw = { ...(s?.settings?.levels || {}), ...g };"
+ },
+ {
+  "id": "S5",
+  "what": "LitRPG mode is ignored",
+  "old": "levelCfg(s).numbersInProse\n            ?",
+  "new": "false\n            ?"
+ },
+ {
+  "id": "S6",
+  "what": "away allies still give support",
+  "old": "const friends = [me, ...activeParty(s).map(",
+  "new": "const friends = [me, ...Object.entries(L.party).map("
+ },
+ {
+  "id": "S7",
+  "what": "away allies still earn XP",
+  "old": "filter(([, m]) => !m.away && mentioned(narr, m.name))",
+  "new": "filter(([, m]) => mentioned(narr, m.name))"
+ },
+ {
+  "id": "S8",
+  "what": "the NPC-check cap never grows with the party",
+  "old": "export const npcCheckCap = (s) => (s?.settings?.modules?.levels === true ? clamp(2 + activeParty(s).length, 2, 5) : 2);",
+  "new": "export const npcCheckCap = () => 2;"
+ },
+ {
+  "id": "S9",
+  "what": "the judge's answer cap ignores the party",
+  "old": ">= maxNpc)",
+  "new": ">= PF_MAX_NPC)"
+ },
+ {
+  "id": "S10",
+  "what": "the party XP share setting is ignored",
+  "old": "share: cfg.partyShare, who: a.m.name",
+  "new": "share: 0.6, who: a.m.name"
+ },
+ {
+  "id": "S11",
+  "what": "the simulator ignores repeat-kill decay",
+  "old": "const units = killUnits(cnt, cfg);",
+  "new": "const units = cnt;"
+ },
+ {
+  "id": "X1",
+  "what": "the stronger-foe bonus is stuck at x3",
+  "old": "if (r >= 1) return Math.min(r ** power, Math.max(1, max));",
+  "new": "if (r >= 1) return Math.min(r ** power, 3);"
+ },
+ {
+  "id": "X2",
+  "what": "the steepness setting is ignored",
+  "old": "if (r >= 1) return Math.min(r ** power, Math.max(1, max));",
+  "new": "if (r >= 1) return Math.min(r ** 1.2, Math.max(1, max));"
+ },
+ {
+  "id": "X3",
+  "what": "trivial foes pay XP (farming)",
+  "old": "return r < 0.4 ? 0 : r ** 2.5;",
+  "new": "return r ** 0.5;"
+ },
+ {
+  "id": "X4",
+  "what": "the combat multiplier is ignored by the engine",
+  "old": "cfg.roleMult[role] * cfg.outcomeMult[outcome] * cfg.pace * cfg.combatMult;",
+  "new": "cfg.roleMult[role] * cfg.outcomeMult[outcome] * cfg.pace;"
+ },
+ {
+  "id": "X5",
+  "what": "the combat multiplier also scales work XP",
+  "old": "Math.round(need * cfg.activityUnit * cfg.pace)",
+  "new": "Math.round(need * cfg.activityUnit * cfg.pace * cfg.combatMult)"
+ },
+ {
+  "id": "X6",
+  "what": "the role multipliers are ignored",
+  "old": "const mult = cfg.roleMult[role] * cfg.outcomeMult[outcome]",
+  "new": "const mult = ({ minion: 0.25, standard: 1, elite: 2.5, boss: 5 })[role] * cfg.outcomeMult[outcome]"
+ },
+ {
+  "id": "X7",
+  "what": "the per-fight ceiling setting is ignored",
+  "old": "const cap = cfg.limiter ? cfg.encounterCap * needXp(r.ent.level) : Infinity;",
+  "new": "const cap = cfg.limiter ? 0.5 * needXp(r.ent.level) : Infinity;"
+ },
+ {
+  "id": "X8",
+  "what": "the turn ceiling is not derived from the fight ceiling",
+  "old": "Math.min(1, encounterCap + 0.1), // a whole turn may pay a little more than one fight",
+  "new": "0.6, // a whole turn may pay a little more than one fight"
+ },
+ {
+  "id": "X9",
+  "what": "the simulator ignores the combat multiplier",
+  "old": "(m.player ? cfg.partMult.main : cfg.partyShare) * cfg.pace * cfg.combatMult;",
+  "new": "(m.player ? cfg.partMult.main : cfg.partyShare) * cfg.pace;"
+ },
+ {
+  "id": "X10",
+  "what": "the preview table ignores the bonus maximum",
+  "old": "const gap = xpFactor(foeLevel, P, cfg);",
+  "new": "const gap = gapFactor(foeLevel, P, cfg.gapPower);"
+ },
+ {
+  "id": "X11",
+  "what": "the engine ignores steepness and maximum",
+  "old": "const gap = xpFactor(f.level, r.lvl, cfg);",
+  "new": "const gap = gapFactor(f.level, r.lvl);"
+ },
+ {
+  "id": "X12",
+  "what": "the Bold preset is broken",
+  "old": "bold: { label: 'Bold (big risks pay big)', activityCap: 0.05, combatMult: 1.5,",
+  "new": "bold: { label: 'Bold (big risks pay big)', activityCap: 0.05, combatMult: 0.1,"
+ },
+ {
+  "id": "X13",
+  "what": "an unnamed foe can be a boss",
+  "old": "if (!named && (role === 'elite' || role === 'boss')) role = 'standard';",
+  "new": ""
+ },
+ {
+  "id": "X14",
+  "what": "a stronger foe pays no extra at all",
+  "old": "if (r >= 1) return Math.min(r ** power, Math.max(1, max));",
+  "new": "if (r >= 1) return 1;"
+ },
+ {
+  "id": "X15",
+  "what": "the global combat default is not applied",
+  "old": "const raw = { ...g, ...(s?.settings?.levels || {}) };",
+  "new": "const raw = { ...(s?.settings?.levels || {}) };"
+ },
+ {
+  "id": "X16",
+  "what": "two level-ups can happen in one turn",
+  "old": "            if (cfg.limiter) {\n                if (ent.xp >= needE) {",
+  "new": "            if (cfg.limiter) {\n                while (ent.level < LEVEL_MAX && ent.xp >= needXp(ent.level)) { ent.xp -= needXp(ent.level); ent.level += 1; ups++; }\n                if (false) {"
+ },
+ {
+  "id": "Z1",
+  "what": "failures also train a skill",
+  "old": "pts += e.tier === 'Critical Success' ? cfg.skillCritPts : e.tier === 'Success' ? cfg.skillPts : 0;",
+  "new": "pts += e.tier === 'Critical Success' ? cfg.skillCritPts : cfg.skillPts;"
+ },
+ {
+  "id": "Z2",
+  "what": "easy tasks train a skill (no difficulty rule)",
+  "old": "if (normDomain(e.domain) !== dom || !(e.dc >= skillMinDc(rank, cfg.skillDcBase))) continue;",
+  "new": "if (normDomain(e.domain) !== dom) continue;"
+ },
+ {
+  "id": "Z3",
+  "what": "automatic wins train a skill",
+  "old": "e.rollSource === 'user' && e.used !== false && !e.lvl?.auto);",
+  "new": "e.rollSource === 'user' && e.used !== false);"
+ },
+ {
+  "id": "Z4",
+  "what": "NPC rolls train the player's skills",
+  "old": "e.turn === turn && e.rollSource === 'user' && e.used !== false && !e.lvl?.auto);",
+  "new": "e.turn === turn && e.used !== false && !e.lvl?.auto);"
+ },
+ {
+  "id": "Z5",
+  "what": "predicted rolls that did not happen train a skill",
+  "old": "e.turn === turn && e.rollSource === 'user' && e.used !== false && !e.lvl?.auto);",
+  "new": "e.turn === turn && e.rollSource === 'user' && !e.lvl?.auto);"
+ },
+ {
+  "id": "Z6",
+  "what": "no per-turn practice cap",
+  "old": "pts = Math.min(pts, cfg.skillTurnCap);",
+  "new": ""
+ },
+ {
+  "id": "Z7",
+  "what": "skills with domain 'any' get trained",
+  "old": "normDomain(sk.domain) !== 'any');",
+  "new": "true);"
+ },
+ {
+  "id": "Z8",
+  "what": "a rank-up can lower the modifier",
+  "old": "sk.mod = Math.max(sk.mod, skillMod(sk.rank));",
+  "new": "sk.mod = skillMod(sk.rank);"
+ },
+ {
+  "id": "Z9",
+  "what": "ranks go past 10",
+  "old": "if (rank < SKILL_RANK_MAX && sk.practice >= skillNeed(rank, cfg.skillNeedMult)) {",
+  "new": "if (sk.practice >= skillNeed(rank, cfg.skillNeedMult)) {"
+ },
+ {
+  "id": "Z10",
+  "what": "skill slots are not enforced",
+  "old": "if (m.key === 'SKILL' && on.levels && list.length >= skillSlots(s.levels.player.level))",
+  "new": "if (false)"
+ },
+ {
+  "id": "Z11",
+  "what": "a story-granted +2 skill starts at rank 1",
+  "old": "export const initialSkillRank = (mod) => (Number(mod) >= 2 ? 6 : 1);",
+  "new": "export const initialSkillRank = (mod) => 1;"
+ },
+ {
+  "id": "Z12",
+  "what": "the skill regression guard is removed",
+  "old": "if (skillsRegressed(skillsBefore, s.inventory.skills)) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "Z13",
+  "what": "rank 6 gives no extra bonus",
+  "old": "export const skillMod = (rank) => (rank >= 6 ? 2 : 1);",
+  "new": "export const skillMod = (rank) => 1;"
+ },
+ {
+  "id": "Z14",
+  "what": "skills train when the level system is off",
+  "old": "    if (on.levels) {\n        fillLevels(s);",
+  "new": "    if (true) {\n        fillLevels(s);"
+ },
+ {
+  "id": "Z15",
+  "what": "the narrator ledger hides skill ranks",
+  "old": "${on.levels && e.mod > 0 ? `, ${skillRankName(skillRankOf(e)).toLowerCase()}` : ''}",
+  "new": ""
+ },
+ {
+  "id": "G1",
+  "what": "growth ignores the 15-turn quiet time",
+  "old": "if (f.growTurn != null && turn - f.growTurn < cfg.growCooldown)",
+  "new": "if (false)"
+ },
+ {
+  "id": "G2",
+  "what": "growth has no lifetime ceiling",
+  "old": "Math.floor(base * cfg.growMaxRatio), ",
+  "new": ""
+ },
+ {
+  "id": "G3",
+  "what": "unnamed or not-yet-met foes can grow",
+  "old": "if (!f || !f.named || f.unseen)",
+  "new": "if (!f)"
+ },
+ {
+  "id": "G4",
+  "what": "a level fixed by the user can grow",
+  "old": "if (f.manual) { rej('GROWTH_FIXED_LEVEL'",
+  "new": "if (false) { rej('GROWTH_FIXED_LEVEL'"
+ },
+ {
+  "id": "G5",
+  "what": "defeated foes can grow",
+  "old": "if (f.defeated) { rej('GROWTH_DEFEATED'",
+  "new": "if (false) { rej('GROWTH_DEFEATED'"
+ },
+ {
+  "id": "G6",
+  "what": "growth does not need the foe in the reply",
+  "old": "if (!mentioned(narr, f.name)) { rej('GROWTH_NOT_IN_REPLY'",
+  "new": "if (false) { rej('GROWTH_NOT_IN_REPLY'"
+ },
+ {
+  "id": "G7",
+  "what": "growth does not update the fallback level",
+  "old": "        f.engineLevel = next;\n",
+  "new": ""
+ },
+ {
+  "id": "G8",
+  "what": "growth is always +1 whatever the reason",
+  "old": "Math.max(1, Math.round(f.level * step))",
+  "new": "1"
+ },
+ {
+  "id": "G9",
+  "what": "the guard ignores foes losing a level",
+  "old": "if (n && n.level < f.level) return true;",
+  "new": "if (false) return true;"
+ },
+ {
+  "id": "G10",
+  "what": "party members can grow by report",
+  "old": "if (partyKey(s, name)) { rej('GROWTH_PARTY'",
+  "new": "if (false) { rej('GROWTH_PARTY'"
+ },
+ {
+  "id": "W1",
+  "what": "stealth and physical use levels even when the setting is off",
+  "old": "(dom === 'stealth' || dom === 'physical') && levelCfg(s).levelDomains === 'wide'",
+  "new": "(dom === 'stealth' || dom === 'physical')"
+ },
+ {
+  "id": "W2",
+  "what": "non-combat checks get combat results (automatic wins, allies)",
+  "old": "if (o.domain && o.domain !== 'combat') {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "W3",
+  "what": "the non-combat level shift is not limited",
+  "old": "out.shift = clamp(base, -FOE_EASE_MAX, 4);",
+  "new": "out.shift = base;"
+ },
+ {
+  "id": "W4",
+  "what": "every non-combat domain uses levels in wide mode",
+  "old": "(dom === 'stealth' || dom === 'physical') && levelCfg(s).levelDomains",
+  "new": "(dom !== 'combat') && levelCfg(s).levelDomains"
+ },
+ {
+  "id": "U1",
+  "what": "getSettings builds a new object on every call again (settings writes are lost)",
+  "old": "    let cur = extension_settings[MODULE_NAME];\n    if (!cur || typeof cur !== 'object') cur = extension_settings[MODULE_NAME] = {};",
+  "new": "    let cur = Object.assign({}, extension_settings[MODULE_NAME]);\n    extension_settings[MODULE_NAME] = cur;"
+ },
+ {
+  "id": "U2",
+  "what": "the 'This turn' switch does nothing",
+  "old": "    if (!uiCfg().events) return '';\n",
+  "new": ""
+ },
+ {
+  "id": "U3",
+  "what": "'Never' still shows the block under replies",
+  "old": "    if (mode === 'never') return '';\n",
+  "new": ""
+ },
+ {
+  "id": "U4",
+  "what": "'Only problems' also shows the module sections",
+  "old": "{ onlyEvents: mode === 'problems' })",
+  "new": "{ onlyEvents: false })"
+ },
+ {
+  "id": "U5",
+  "what": "a preset also changes the global Dice system",
+  "old": "export const presetModules = (name) => Object.fromEntries(PANEL_MODULES.map(",
+  "new": "export const presetModules = (name) => Object.fromEntries([...PANEL_MODULES, 'dnd'].map("
+ },
+ {
+  "id": "U6",
+  "what": "a preset is recognised when only some modules match",
+  "old": "PANEL_MODULES.every((m) => isOn(modules, m) === MODULE_PRESETS[n].on.includes(m))",
+  "new": "PANEL_MODULES.some((m) => isOn(modules, m) === MODULE_PRESETS[n].on.includes(m))"
+ },
+ {
+  "id": "U7",
+  "what": "the status line hides extraction problems",
+  "old": "${s.lastCommit?.extract && s.lastCommit.extract !== 'ok' ? ` · ⚠ extraction ${s.lastCommit.extract}` : ''}",
+  "new": ""
+ },
+ {
+  "id": "U8",
+  "what": "the tab shows raw module ids instead of names",
+  "old": "return card({ icon: i.icon, name: i.name, desc: i.desc,",
+  "new": "return card({ icon: i.icon, name: m, desc: i.desc,"
+ },
+ {
+  "id": "U9",
+  "what": "the Dice system card toggles a per-chat module",
+  "old": "attrs: i.global ? 'data-ui=\"dice\" ' : `data-mod=\"${m}\" `, chips, note });",
+  "new": "attrs: `data-mod=\"${m}\" `, chips, note });"
+ },
+ {
+  "id": "U11",
+  "what": "an off-by-default module shows no 'off by default' chip",
+  "old": "if (OPT_IN.includes(m)) chips.push('off by default');",
+  "new": ""
+ },
+ {
+  "id": "U12",
+  "what": "the dice-off warning for levels is never shown",
+  "old": "if (m === 'levels' && on('levels') && !dice) note =",
+  "new": "if (false) note ="
+ },
+ {
+  "id": "C1",
+  "what": "the stylesheet is corrupted by a leftover escape sequence (a real build mistake)",
+  "old": "/* modules tab: grouped cards with switches */\n",
+  "new": "/* modules tab: grouped cards with switches */\\n",
+  "file": "style.css"
+ },
+ {
+  "id": "C2",
+  "what": "the XP bar track loses display:flex",
+  "old": ".ff5vst_btrack.xpt { display: flex;",
+  "new": ".ff5vst_btrack.xpt { display: block;",
+  "file": "style.css"
+ },
+ {
+  "id": "C3",
+  "what": "a rule the new tab needs is deleted",
+  "old": ".ff5vst_mcard.on {",
+  "new": ".ff5vst_mcard_gone {",
+  "file": "style.css"
+ },
+ {
+  "id": "E1",
+  "what": "an import stores no baseline snapshot (the first swipe or delete wipes the imported state)",
+  "old": "    next.snapshots[-1] = { h: null, s: core(next) };\n",
+  "new": ""
+ },
+ {
+  "id": "E2",
+  "what": "an export also contains the per-message stores",
+  "old": "return { ...core(full), levelEdits: jclone(full.levelEdits || {}),",
+  "new": "return { ...jclone(full), levelEdits: jclone(full.levelEdits || {}),"
+ },
+ {
+  "id": "E3",
+  "what": "an import drops the level edits",
+  "old": "next.levelEdits = isObj(obj.levelEdits) ? obj.levelEdits : {};",
+  "new": "next.levelEdits = {};"
+ },
+ {
+  "id": "E4",
+  "what": "an import drops the fixed NPC levels and rules",
+  "old": "next.levelCodex = isObj(obj.levelCodex) ? obj.levelCodex : {};",
+  "new": "next.levelCodex = {};"
+ },
+ {
+  "id": "E5",
+  "what": "an import accepts any file",
+  "old": "    if (!obj || typeof obj.turn !== 'number') throw new Error('not a VST state file');\n    const next",
+  "new": "    const next"
+ },
+ {
+  "id": "E6",
+  "what": "an import trusts per-message stores found in the file",
+  "old": "Object.assign(emptyState(), obj, Object.fromEntries(STORES.map((k) => [k, {}])), { lastProcessedMesId: null, version: STATE_VERSION })",
+  "new": "Object.assign(emptyState(), obj, { lastProcessedMesId: null, version: STATE_VERSION })"
+ },
+ {
+  "id": "L1",
+  "what": "the ceiling still caps a reply when the limiter is off",
+  "old": "const g = lvl0 >= LEVEL_MAX ? 0 : Math.floor(cfg.limiter ? Math.min(got, cfg.turnCap * needE) : got);",
+  "new": "const g = lvl0 >= LEVEL_MAX ? 0 : Math.floor(Math.min(got, cfg.turnCap * needE));"
+ },
+ {
+  "id": "L2",
+  "what": "the per-fight ceiling still applies when the limiter is off",
+  "old": "const cap = cfg.limiter ? cfg.encounterCap * needXp(r.ent.level) : Infinity;",
+  "new": "const cap = cfg.encounterCap * needXp(r.ent.level);"
+ },
+ {
+  "id": "L3",
+  "what": "the kills-counted setting is ignored",
+  "old": "if (kills >= cfg.maxKills)",
+  "new": "if (kills >= 6)"
+ },
+ {
+  "id": "L4",
+  "what": "the repeat-kill table is ignored",
+  "old": "const decay = named ? 1 : cfg.decay[Math.min(earlier, cfg.decay.length - 1)];",
+  "new": "const decay = named ? 1 : [1, 1, 0.75, 0.5, 0.25, 0][Math.min(earlier, 5)];"
+ },
+ {
+  "id": "L5",
+  "what": "the \"inside one fight\" switch is ignored",
+  "old": "const earlier = recs.filter((e) => cfg.decayInFight || e.f !== fight.id).length;",
+  "new": "const earlier = recs.length;"
+ },
+ {
+  "id": "L6",
+  "what": "kills are remembered forever",
+  "old": ".filter((e) => turn - e.t < cfg.decayWindow);\n            for (let i",
+  "new": ".filter((e) => true);\n            for (let i"
+ },
+ {
+  "id": "F1",
+  "what": "kills are judged at your CURRENT level, not the level when the fight began",
+  "old": "recipients.push({ ent: p, lvl: fight.level, share: cfg.partMult[part], who: '' });",
+  "new": "recipients.push({ ent: p, lvl: p.level, share: cfg.partMult[part], who: '' });"
+ },
+ {
+  "id": "F2",
+  "what": "allies are judged at their current level",
+  "old": "recipients.push({ ent: a.m, lvl: fight.allies[a.k], share: cfg.partyShare, who: a.m.name });",
+  "new": "recipients.push({ ent: a.m, lvl: a.m.level, share: cfg.partyShare, who: a.m.name });"
+ },
+ {
+  "id": "F3",
+  "what": "a fight never ends",
+  "old": "    if (L.fight && !liveNow().length) L.fight = null;\n",
+  "new": ""
+ },
+ {
+  "id": "F4",
+  "what": "a level set by hand does not end the fight record",
+  "old": "        L.fight = null; // a level you set by hand ends the fight record: the next kill is judged at the level you just chose\n",
+  "new": ""
+ },
+ {
+  "id": "F5",
+  "what": "every reply starts a new fight record",
+  "old": "if (!L.fight) L.fight = {",
+  "new": "L.fight = {"
+ },
+ {
+  "id": "T1",
+  "what": "table mode is ignored",
+  "old": "    return cfg.xpMode === 'table' ? tableFactor((E + 5) / (P + 5), cfg.xpTable) : gapFactor(E, P, cfg.gapPower, cfg.gapMax);",
+  "new": "    return gapFactor(E, P, cfg.gapPower, cfg.gapMax);"
+ },
+ {
+  "id": "T2",
+  "what": "the table is not interpolated in the log of the ratio",
+  "old": "const t = (Math.log(r) - Math.log(A[i])) / (Math.log(A[i + 1]) - Math.log(A[i]));",
+  "new": "const t = (r - A[i]) / (A[i + 1] - A[i]);"
+ },
+ {
+  "id": "T3",
+  "what": "a foe far above the last row pays nothing",
+  "old": "if (r >= A[A.length - 1]) return table[table.length - 1];",
+  "new": "if (r >= A[A.length - 1]) return 0;"
+ },
+ {
+  "id": "T4",
+  "what": "an invalid table is accepted",
+  "old": "const tableOk = Array.isArray(raw.xpTable) && raw.xpTable.length === XP_ANCHORS.length && raw.xpTable.every((n) => Number.isFinite(Number(n)));",
+  "new": "const tableOk = Array.isArray(raw.xpTable);"
+ },
+ {
+  "id": "T5",
+  "what": "table percentages are not bounded",
+  "old": "clamp(Number(n), 0, 100000) / 100",
+  "new": "Number(n) / 100"
+ },
+ {
+  "id": "T6",
+  "what": "the preview ignores the limiter",
+  "old": "const cap = cfg.limiter ? cfg.encounterCap * need : Infinity;",
+  "new": "const cap = cfg.encounterCap * need;"
+ },
+ {
+  "id": "R1",
+  "what": "the defeat rate is ignored",
+  "old": "outcomeMult: { defeated: pct(raw.defeatedPct, 0, 10000, 100),",
+  "new": "outcomeMult: { defeated: 1,"
+ },
+ {
+  "id": "R2",
+  "what": "the escape rate is ignored",
+  "old": "escaped: pct(raw.escapedPct, 0, 10000, 15)",
+  "new": "escaped: 0.15"
+ },
+ {
+  "id": "R3",
+  "what": "the participation rates are ignored",
+  "old": "partMult: { main: pct(raw.mainPct, 0, 10000, 100), assist: pct(raw.assistPct, 0, 10000, 50), bystander: pct(raw.bystanderPct, 0, 10000, 0) },",
+  "new": "partMult: { main: 1, assist: 0.5, bystander: 0 },"
+ },
+ {
+  "id": "R4",
+  "what": "activities counted per reply is ignored",
+  "old": "if (acts >= cfg.activitiesPerTurn)",
+  "new": "if (acts >= 2)"
+ },
+ {
+  "id": "R5",
+  "what": "the work rate is ignored",
+  "old": "Math.round(need * cfg.activityUnit * cfg.pace)",
+  "new": "Math.round(need * 0.005 * cfg.pace)"
+ },
+ {
+  "id": "Q1",
+  "what": "a quest that appears and finishes in one reply pays",
+  "old": "if (status !== 'completed' || !canXp || since === undefined || since >= turn) continue;",
+  "new": "if (status !== 'completed' || !canXp) continue;"
+ },
+ {
+  "id": "Q2",
+  "what": "a quest pays every time it is reported complete",
+  "old": "if (!(share > 0) || L.questPaid[pk] !== undefined) continue;",
+  "new": "if (!(share > 0)) continue;"
+ },
+ {
+  "id": "Q3",
+  "what": "the quest rates are ignored",
+  "old": "const share = main ? cfg.questMain : cfg.questSide;",
+  "new": "const share = main ? 0.5 : 0.2;"
+ },
+ {
+  "id": "Q4",
+  "what": "quest XP ignores the limiter",
+  "old": "const x = Math.min(Math.max(1, Math.round(need * share * cfg.pace)), room);",
+  "new": "const x = Math.max(1, Math.round(need * share * cfg.pace));"
+ },
+ {
+  "id": "K1",
+  "what": "the skill points per success are ignored",
+  "old": "e.tier === 'Success' ? cfg.skillPts : 0;",
+  "new": "e.tier === 'Success' ? 1 : 0;"
+ },
+ {
+  "id": "K2",
+  "what": "the skill need per rank is ignored",
+  "old": "sk.practice >= skillNeed(rank, cfg.skillNeedMult)",
+  "new": "sk.practice >= skillNeed(rank)"
+ },
+ {
+  "id": "K3",
+  "what": "the skill difficulty offset is ignored",
+  "old": "skillMinDc(rank, cfg.skillDcBase)",
+  "new": "skillMinDc(rank)"
+ },
+ {
+  "id": "H1",
+  "what": "the growth percentages are ignored",
+  "old": "const step = cfg.grow[reason];",
+  "new": "const step = ({ training: 0.04, battle: 0.06, power_up: 0.15 })[reason];"
+ },
+ {
+  "id": "H2",
+  "what": "growth switched off to 0% still gives +1",
+  "old": "if (!(step > 0)) { rej('GROWTH_OFF'",
+  "new": "if (false) { rej('GROWTH_OFF'"
+ },
+ {
+  "id": "D1",
+  "what": "a hidden disguise still shows the true level to the narrator",
+  "old": "const view = (r) => (r.disguise?.hide ? { level: r.disguise.level, label: r.disguise.label } : { level: r.level, label: '' });",
+  "new": "const view = (r) => ({ level: r.level, label: '' });"
+ },
+ {
+  "id": "D2",
+  "what": "the battle-odds line leaks the real strength in hide mode",
+  "old": "if (odds && !anyDisguise(s, 'hide'))",
+  "new": "if (odds)"
+ },
+ {
+  "id": "D3",
+  "what": "a secret disguise is not marked SECRET",
+  "old": "const secret = (r, who) => (r.disguise && !r.disguise.hide ? ",
+  "new": "const secret = (r, who) => (false ? "
+ },
+ {
+  "id": "D4",
+  "what": "the extractor is shown the true rank",
+  "old": "`${f.name} (${rankOf(apparent(f)).id})`",
+  "new": "`${f.name} (${rankOf(f.level).id})`"
+ },
+ {
+  "id": "D5",
+  "what": "the dice use the APPARENT level of a disguised foe",
+  "old": "if (f) return { id: nk(f.name), side: 'foe', name: f.name, level: f.level };",
+  "new": "if (f) return { id: nk(f.name), side: 'foe', name: f.name, level: f.disguise ? f.disguise.level : f.level };"
+ },
+ {
+  "id": "D6",
+  "what": "a removed disguise stays on the record",
+  "old": "        else delete rec.disguise;\n",
+  "new": "        else { /* kept */ }\n"
+ },
+ {
+  "id": "D7",
+  "what": "an invalid disguise level becomes level 1",
+  "old": "const lvl = Number.isFinite(n) && n >= LEVEL_MIN ? Math.min(n, LEVEL_MAX) : 0;",
+  "new": "const lvl = clamp(n || 0, LEVEL_MIN, LEVEL_MAX);"
+ },
+ {
+  "id": "D8",
+  "what": "the narrator is never told to keep a secret level secret",
+  "old": "if (anyDisguise(s, 'secret')) L.push(",
+  "new": "if (false) L.push("
+ },
+ {
+  "id": "D9",
+  "what": "an export leaves the disguises out",
+  "old": "levelDisguise: jclone(full.levelDisguise || {}), aliases: jclone(full.aliases || {})",
+  "new": "aliases: jclone(full.aliases || {})"
+ },
+ {
+  "id": "D10",
+  "what": "an import drops the disguises",
+  "old": "next.levelDisguise = isObj(obj.levelDisguise) ? obj.levelDisguise : {};",
+  "new": "next.levelDisguise = {};"
+ },
+ {
+  "id": "D11",
+  "what": "a rollback does not re-apply the disguises",
+  "old": "applyPendingEdits(next, next.levelEdits, next.turn); syncDisguise(next, next.levelDisguise); }",
+  "new": "applyPendingEdits(next, next.levelEdits, next.turn); }"
+ },
+ {
+  "id": "P1",
+  "what": "a custom value is dropped from the Combat XP dialog (saving would reset it)",
+  "old": "options: opts(withCur(COMBAT, cfg.combatMult, fx)), value: cfg.combatMult",
+  "new": "options: opts(COMBAT), value: cfg.combatMult"
+ },
+ {
+  "id": "P2",
+  "what": "the Limits dialog ignores the limiter choice",
+  "old": "limiter: v.lim === 'on', turnCapPct: v.turn,",
+  "new": "limiter: true, turnCapPct: v.turn,"
+ },
+ {
+  "id": "P3",
+  "what": "the Rates dialog stores the work rate in the wrong unit",
+  "old": "activityUnitPct: v.wu / 10,",
+  "new": "activityUnitPct: v.wu,"
+ },
+ {
+  "id": "P4",
+  "what": "the Disguise dialog keeps a disguise equal to the real level",
+  "old": "if (v.level === rec.level && !str(v.label)) delete s.levelDisguise[key];",
+  "new": "if (false) delete s.levelDisguise[key];"
+ },
+ {
+  "id": "P5",
+  "what": "the panel never shows a fight in progress",
+  "old": "if (L.fight) h += `<div",
+  "new": "if (false) h += `<div"
+ },
+ {
+  "id": "P6",
+  "what": "the panel hides that the limiter is off",
+  "old": "${cfg.limiter ? '' : ' · <b style=\"color:#f9e2af\">limiter OFF</b>'}",
+  "new": ""
+ },
+ {
+  "id": "P7",
+  "what": "the XP table dialog ignores the mode choice",
+  "old": "xpMode: v.mode === 'table' ? 'table' : 'curve', xpTable: v.mode === 'reset' ? null : table",
+  "new": "xpMode: 'curve', xpTable: v.mode === 'reset' ? null : table"
+ },
+ {
+  "id": "Y1",
+  "what": "a locked-on-first-set identity field is not locked",
+  "old": "cur === undefined && REG_AUTO_LOCK.includes(f)",
+  "new": "false && REG_AUTO_LOCK.includes(f)",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y2",
+  "what": "key facts are not deduplicated",
+  "old": "if (have.has(f.toLowerCase())) continue;",
+  "new": "if (false) continue;",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y3",
+  "what": "key facts are not capped",
+  "old": "if (entity.fields.key_facts.length > REG_MAX_FACTS)",
+  "new": "if (false)",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y4",
+  "what": "a locked field is overwritten instead of queued",
+  "old": "else if (!regEq(cur, v)) r.pendingConflicts.push({ id: regId(), entity: name, field: f, oldValue: cur, newValue: v });",
+  "new": "else if (!regEq(cur, v)) e.fields[f] = v;",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y5",
+  "what": "an excluded character is still updated",
+  "old": "if (e.excludeFromExtraction) continue;",
+  "new": "if (false) continue;",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y6",
+  "what": "the registry is injected while the module is off",
+  "old": "const t = regActive() ? regPlan() :",
+  "new": "const t = true ? regPlan() :",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y7",
+  "what": "a result for another chat is saved",
+  "old": "if (host.getChatKey() !== key) { regFail('CHAT_CHANGED', null, undefined, manual);",
+  "new": "if (false) { regFail('CHAT_CHANGED', null, undefined, manual);",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y9",
+  "what": "no repair pass after a bad answer",
+  "old": "try { const fixed = await regAsk(regRepair(String(raw)));",
+  "new": "try { const fixed = await Promise.reject(new Error('off'));",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y10",
+  "what": "a stale watermark can stall extraction",
+  "old": "if (r.lastExtractedIndex > n) { r.lastExtractedIndex = n; regSave(r); }",
+  "new": "if (false) { r.lastExtractedIndex = n; regSave(r); }",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y11",
+  "what": "world notes go in the rolling chat depth",
+  "old": "extension_prompt_types.IN_PROMPT, 0, false, role); // next to the scenario",
+  "new": "extension_prompt_types.IN_CHAT, 0, false, role); // next to the scenario",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y12",
+  "what": "critical constraints use the registry depth",
+  "old": "reg.criticalDepth, false, role)",
+  "new": "reg.injectionDepth, false, role)",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y13",
+  "what": "a second parent beside a locked one is added",
+  "old": "x.type === 'parent_child' && x.locked && x.child === rel.child && x.parent !== rel.parent",
+  "new": "false",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y14",
+  "what": "a character that is not included is still injected",
+  "old": ".filter(([, e]) => e.included && regHasData(e))",
+  "new": ".filter(([, e]) => regHasData(e))",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y15",
+  "what": "the registry is ON by default for old chats",
+  "old": "const OPT_IN = ['levels', 'registry'];",
+  "new": "const OPT_IN = ['levels'];"
+ },
+ {
+  "id": "Y16",
+  "what": "a relationship with a hidden character is injected",
+  "old": "regRelPeople(x).every((p) => r.entities[p]?.included &&",
+  "new": "regRelPeople(x).some((p) => r.entities[p]?.included &&",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y17",
+  "what": "any sex value is accepted",
+  "old": "if (v !== 'male' && v !== 'female') continue;",
+  "new": "if (false) continue;",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y18",
+  "what": "the registry dropdown appears in the per-message block",
+  "old": "if (d.panelOnly && !editable) continue;",
+  "new": ""
+ },
+ {
+  "id": "Y19",
+  "what": "an imported file puts the registry into the state",
+  "old": "delete next.registry;",
+  "new": ""
+ },
+ {
+  "id": "Y20",
+  "what": "the tracker's state blocks are sent to the registry extractor",
+  "old": "}: ${host.stripBlocks(m.mes ?? '')}`",
+  "new": "}: ${(m.mes ?? '')}`",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y22",
+  "what": "auto extraction fires on every message",
+  "old": "< reg.extractEveryN) return false;",
+  "new": "< 0) return false;",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y24",
+  "what": "every foe, named or not, is seeded",
+  "old": "Object.values(s?.levels?.foes || {}).filter((f) => f.named)",
+  "new": "Object.values(s?.levels?.foes || {})",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y25",
+  "what": "the settings carry-over runs on every start",
+  "old": "if (cfg.migrated) return false;",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y26",
+  "what": "the state extractor and the registry may overlap",
+  "old": "host.afterQueue(() => { if (host.getChatKey() !== key) return; regCheckAuto(); regRefreshStamp(); });",
+  "new": "Promise.resolve().then(() => { if (host.getChatKey() !== key) return; regCheckAuto(); regRefreshStamp(); });",
+  "file": "registry.js"
+ },
+ {
+  "id": "Y27",
+  "what": "bond events between two NPCs move the bond again",
+  "old": "if (m.withUser === false) { rej('BOND_NOT_WITH_USER'",
+  "new": "if (false) { rej('BOND_NOT_WITH_USER'"
+ },
+ {
+  "id": "Y28",
+  "what": "the extractor's with_user flag is ignored when reading its answer",
+  "old": "if (wu === false || /^(false|no|0|n)$/i.test(String(wu ?? '')))",
+  "new": "if (false)"
+ },
+ {
+  "id": "Y29",
+  "what": "the extractor is no longer told NPC-to-NPC events do not count",
+  "old": "NEVER report what happens between two NPCs.",
+  "new": "Report what happens between NPCs too."
+ },
+ {
+  "id": "Y30",
+  "what": "the narrator text is no longer cleaned of \"the player\"",
+  "old": "const text = scrubUser(L.join('\\n'), userName);",
+  "new": "const text = L.join('\\n');"
+ },
+ {
+  "id": "Y31",
+  "what": "state text from the extractor is not cleaned",
+  "old": "args: args.map((x) => scrubUser(str(x), userName))",
+  "new": "args: args.map((x) => str(x))"
+ },
+ {
+  "id": "Y32",
+  "what": "the extractor prompt calls the user \"the player\" again",
+  "old": "const rules = userRole(",
+  "new": "const rules = ("
+ },
+ {
+  "id": "Y33",
+  "what": "the \"player inventory\" header is back",
+  "old": "put('inventory', 'Your inventory — '",
+  "new": "put('inventory', 'Player inventory — '"
+ },
+ {
+  "id": "Y34",
+  "what": "a bare \"player\" (chess player) is rewritten",
+  "old": "        .replace(/\\bthe\\s+player\\b(?!\\s+piano)/gi, () => n);",
+  "new": "        .replace(/\\bplayer\\b/gi, () => n);"
+ },
+ {
+  "id": "V1",
+  "what": "name matching is case-sensitive again",
+  "old": "n.toLowerCase() === t.toLowerCase()",
+  "new": "n === t",
+  "file": "util.js"
+ },
+ {
+  "id": "V2",
+  "what": "an ambiguous name is guessed instead of skipped",
+  "old": "fits.length === 1 ? { name: fits[0] } : fits.length > 1 ? { ambiguous: true } : {}",
+  "new": "fits.length >= 1 ? { name: fits[0] } : {}",
+  "file": "util.js"
+ },
+ {
+  "id": "V3",
+  "what": "a short name no longer finds the full name",
+  "old": "rt.every((w) => nt.includes(w)) ||",
+  "new": "false ||",
+  "file": "util.js"
+ },
+ {
+  "id": "V4",
+  "what": "the tracker's own spelling of names is ignored",
+  "old": "regMatchName(shown, [...Object.keys(r.entities), ...known])",
+  "new": "regMatchName(shown, Object.keys(r.entities))",
+  "file": "registry.js"
+ },
+ {
+  "id": "V5",
+  "what": "an ambiguous extracted name creates a character",
+  "old": "if (m.ambiguous) { (out.ambiguous ??= []).push(String(rawName).trim()); continue; }",
+  "new": "if (false) { continue; }",
+  "file": "registry.js"
+ },
+ {
+  "id": "V6",
+  "what": "deleting a character leaves their relationships",
+  "old": "r.relationships = r.relationships.filter((x) => !dead.includes(x.id));",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "V7",
+  "what": "deleting a character leaves their queued conflicts",
+  "old": "r.pendingConflicts = r.pendingConflicts.filter((c) => c.entity !== name);",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "V8",
+  "what": "a manual fact can be added twice",
+  "old": "if (!list.some((x) => x.toLowerCase() === text.toLowerCase())) list.push(text);",
+  "new": "list.push(text);",
+  "file": "registry.js"
+ },
+ {
+  "id": "V9",
+  "what": "any setting name is accepted as a flag",
+  "old": "if (!FLAGS.includes(flag))",
+  "new": "if (false)",
+  "file": "registry.js"
+ },
+ {
+  "id": "V10",
+  "what": "a height that is not a number is saved",
+  "old": "if (String(raw).trim() && !v) return fail(",
+  "new": "if (false) return fail(",
+  "file": "registry.js"
+ },
+ {
+  "id": "V11",
+  "what": "editing a deleted character re-creates them",
+  "old": "const entityOf = (r, name) => (r.entities[name] ? regEnsure(r, name) : null);",
+  "new": "const entityOf = (r, name) => regEnsure(r, name);",
+  "file": "registry.js"
+ },
+ {
+  "id": "V12",
+  "what": "the prompt cap does nothing",
+  "old": "while (maxChars > 0 && list.length > 1 && registry.length > maxChars)",
+  "new": "while (false)",
+  "file": "registry.js"
+ },
+ {
+  "id": "V13",
+  "what": "pinned characters are cut first",
+  "old": "const rank = (n, e) => (e.pinned ? 0 :",
+  "new": "const rank = (n, e) => (e.pinned ? 2 :",
+  "file": "registry.js"
+ },
+ {
+  "id": "V14",
+  "what": "recent-only mode injects everyone",
+  "old": "if (mode === 'recent') list = list.filter(([n, e]) => rank(n, e) < 2);",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "V15",
+  "what": "relationships of capped-out characters stay",
+  "old": "registry = render(list, true); }",
+  "new": "registry = render(list, false); }",
+  "file": "registry.js"
+ },
+ {
+  "id": "V16",
+  "what": "deleting a character no longer asks",
+  "old": "if (typeof confirm === 'function' && !confirm(",
+  "new": "if (false && !confirm(",
+  "file": "registry.js"
+ },
+ {
+  "id": "V17",
+  "what": "accepting a conflict for a deleted character re-creates them",
+  "old": "if (accept && r.entities[c.entity]) regEnsure",
+  "new": "if (accept) regEnsure",
+  "file": "registry.js"
+ },
+ {
+  "id": "V18",
+  "what": "the extraction pass ignores the tracker's names",
+  "old": "regKnownNames(tracked), out,",
+  "new": "[], out,",
+  "file": "registry.js"
+ },
+ {
+  "id": "V19",
+  "what": "the recent window is ignored",
+  "old": "slice(-n).map((m) => host.stripBlocks",
+  "new": "slice(0).map((m) => host.stripBlocks",
+  "file": "registry.js"
+ },
+ {
+  "id": "V20",
+  "what": "a locked world note can be edited",
+  "old": "if (r.worldNotes.locked) return fail('The world notes are locked.');",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "V21",
+  "what": "the header never says when the registry last ran",
+  "old": "const head = done ? `updated at message ${done}` : 'not run yet';",
+  "new": "const head = 'never updated';",
+  "file": "registry.js"
+ },
+ {
+  "id": "V22",
+  "what": "an automatic failure is silent",
+  "old": "if (!manual && code !== 'CHAT_CHANGED') toastr?.warning(",
+  "new": "if (false) toastr?.warning(",
+  "file": "registry.js"
+ },
+ {
+  "id": "V23",
+  "what": "a failed automatic pass is retried on every message",
+  "old": "if (n < regUi.retryAt) return false;",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "V24",
+  "what": "the countdown ignores the interval setting",
+  "old": "const left = Math.max(0, reg.extractEveryN - (total - Math.min(done, total)));",
+  "new": "const left = Math.max(0, 30 - (total - Math.min(done, total)));",
+  "file": "registry.js"
+ },
+ {
+  "id": "J1",
+  "what": "your wounds cost no roll penalty",
+  "old": "if (WOUND_DOMAINS.includes(d) && woundsOn(s) && woundMod(s.levels?.player)) out.push(",
+  "new": "if (false && woundsOn(s) && woundMod(s.levels?.player)) out.push("
+ },
+ {
+  "id": "J2",
+  "what": "a Hurt character already rolls worse",
+  "old": "const WOUND_PENALTY = [0, 0, -1, -2, -2];",
+  "new": "const WOUND_PENALTY = [0, -1, -1, -2, -2];"
+ },
+ {
+  "id": "J3",
+  "what": "injured allies and foes roll unpenalised",
+  "old": ": npcWoundMod(s, who, normDomain(domain));",
+  "new": ": 0;"
+ },
+ {
+  "id": "J4",
+  "what": "losing a check you started costs nothing",
+  "old": "else if (c.tier !== 'Near Miss') hurt = actor;",
+  "new": "else if (false) hurt = actor;"
+ },
+ {
+  "id": "J5",
+  "what": "a near miss costs a wound",
+  "old": "else if (c.tier !== 'Near Miss') hurt = actor;",
+  "new": "else if (true) hurt = actor;"
+ },
+ {
+  "id": "J6",
+  "what": "a critical hurts no more than a normal hit",
+  "old": "moveWound(hurt.rec, big ? 2 : 1, turn)",
+  "new": "moveWound(hurt.rec, 1, turn)"
+ },
+ {
+  "id": "J7",
+  "what": "with no target the one named foe is not hurt",
+  "old": "(!c.target ? soleNamedFoe(s) : null)",
+  "new": "null"
+ },
+ {
+  "id": "J8",
+  "what": "an enemy that fails still hurts",
+  "old": "    } else if (win) {\n        hurt = target && target.kind !== 'foe'",
+  "new": "    } else if (true) {\n        hurt = target && target.kind !== 'foe'"
+ },
+ {
+  "id": "J9",
+  "what": "non-combat checks wound people",
+  "old": "if (on.levels && woundsOn(s) && normDomain(c.domain) === 'combat') applyWoundHit",
+  "new": "if (on.levels && woundsOn(s)) applyWoundHit"
+ },
+ {
+  "id": "J11",
+  "what": "wounds heal during a fight",
+  "old": "    if (inFight) return;\n    const every",
+  "new": "    const every"
+ },
+ {
+  "id": "J12",
+  "what": "wounds heal every quiet reply",
+  "old": "turn - (b.rec.woundTurn ?? 0) < every",
+  "new": "false"
+ },
+ {
+  "id": "J13",
+  "what": "treatment heals someone who is not wounded",
+  "old": "if (!woundOf(body.rec)) { rej('CARE_NOT_WOUNDED'",
+  "new": "if (false) { rej('CARE_NOT_WOUNDED'"
+ },
+ {
+  "id": "J14",
+  "what": "treatment heals someone who is not in the reply",
+  "old": "body.kind !== 'player' && !mentioned(narr, body.name)",
+  "new": "false"
+ },
+ {
+  "id": "J15",
+  "what": "treatment heals more than one step per reply",
+  "old": "if (cared.has(body.key)) continue; // one step per character and reply",
+  "new": ""
+ },
+ {
+  "id": "J16",
+  "what": "losing a fight leaves you unhurt",
+  "old": "woundOf(p) < 3) { const mv = moveWound(p, 3 - woundOf(p), turn);",
+  "new": "woundOf(p) < 0) { const mv = moveWound(p, 3 - woundOf(p), turn);"
+ },
+ {
+  "id": "J17",
+  "what": "a defeated named foe is not Down",
+  "old": "if (woundsOn(s)) moveWound(f, WOUND_MAX, turn);",
+  "new": ""
+ },
+ {
+  "id": "J18",
+  "what": "a wound set by hand is ignored",
+  "old": "if (e.op === 'wound') return note(applyWoundEdit(s, e, turn));",
+  "new": ""
+ },
+ {
+  "id": "J19",
+  "what": "the narrator is not told who is hurt",
+  "old": "    if (hurt.length) out.push(`Wounds: ",
+  "new": "    if (false) out.push(`Wounds: "
+ },
+ {
+  "id": "J20",
+  "what": "the narrator gets no wound rules",
+  "old": "if (woundsOn(s) && woundList(s).length) L.push('Wounds (plugin-owned",
+  "new": "if (false) L.push('Wounds (plugin-owned"
+ },
+ {
+  "id": "J21",
+  "what": "the fight card is always shown",
+  "old": "show: (s) => woundsOn(s) && !!s.levels && (",
+  "new": "show: (s) => true || ("
+ },
+ {
+  "id": "J22",
+  "what": "edit buttons appear in the per-message block",
+  "old": "const btns = (kind, key) => (ed ?",
+  "new": "const btns = (kind, key) => (true ?"
+ },
+ {
+  "id": "J23",
+  "what": "the wounds switch does nothing",
+  "old": "export const woundsOn = (s) => s?.settings?.modules?.levels === true && levelCfg(s).wounds;",
+  "new": "export const woundsOn = (s) => s?.settings?.modules?.levels === true;"
+ },
+ {
+  "id": "J24",
+  "what": "the roll log does not say what a roll cost",
+  "old": "if (entry) entry.hit = {",
+  "new": "if (false) entry.hit = {"
+ },
+ {
+  "id": "J25",
+  "what": "the level dialog does not save wounds",
+  "old": "wounds: v.wounds !== 'off', woundHeal: clamp(v.heal, 1, 200) }; });",
+  "new": "}; });"
+ },
+ {
+  "id": "J26",
+  "what": "the care report is dropped",
+  "old": "push('CARE', '', [name, how]);",
+  "new": ""
+ },
+ {
+  "id": "J27",
+  "what": "a hidden section is shown anyway",
+  "old": "if (d.show && !d.show(s)) continue;",
+  "new": ""
+ },
+ {
+  "id": "J28",
+  "what": "a name with markup reaches the fight card unescaped",
+  "old": "`<li><b>${esc(name)}</b> <span class=\"ff5vst_muted\">${extra}</span>",
+  "new": "`<li><b>${name}</b> <span class=\"ff5vst_muted\">${extra}</span>"
+ },
+ {
+  "id": "FC1",
+  "what": "the focus setting is ignored",
+  "old": "if (cfg.mode !== 'focus' || !String(recent).trim()) return null;",
+  "new": "if (false) return null;"
+ },
+ {
+  "id": "FC2",
+  "what": "a character named in the recent messages is not in focus",
+  "old": "if (mentioned(recent, name) ||",
+  "new": "if (false ||"
+ },
+ {
+  "id": "FC3",
+  "what": "party members can drop out of focus",
+  "old": "|| s.levels?.party?.[k] ||",
+  "new": "|| false ||"
+ },
+ {
+  "id": "FC4",
+  "what": "the place of the scene does not count",
+  "old": "|| sameplace)",
+  "new": "|| false)"
+ },
+ {
+  "id": "FC5",
+  "what": "a grudge does not keep someone in focus",
+  "old": "|| s.bonds[k]?.grudge >= 3 ||",
+  "new": "|| false ||"
+ },
+ {
+  "id": "FC6",
+  "what": "registry pins do not keep someone in focus",
+  "old": "|| pinned.has(k) ||",
+  "new": "|| false ||"
+ },
+ {
+  "id": "FC7",
+  "what": "the extractor ledger is filtered like the narrator's",
+  "old": "const seen = (k) => !narrator || !focus || focus.has(k);",
+  "new": "const seen = (k) => !focus || focus.has(k);"
+ },
+ {
+  "id": "FC8",
+  "what": "out-of-focus NPCs vanish without the one-line list",
+  "old": "if (rest.length && level < 2) put('bonds'",
+  "new": "if (false) put('bonds'"
+ },
+ {
+  "id": "FC9",
+  "what": "reminder notes can be pushed into the shortened tier",
+  "old": "const rules = entries.filter((e) => e.tag === 'R').slice(-6);",
+  "new": "const rules = [];"
+ },
+ {
+  "id": "FC10",
+  "what": "older notes are not shortened",
+  "old": "${older.map((e) => `[${e.tag}] ${shortNote(e.text)}`).join(' ')}",
+  "new": "${older.map((e) => `[${e.tag}] ${e.text}`).join(' ')}"
+ },
+ {
+  "id": "FC11",
+  "what": "trim level 1 keeps the older notes",
+  "old": "if (older.length && level < 1)",
+  "new": "if (older.length)"
+ },
+ {
+  "id": "FC12",
+  "what": "trim level 2 keeps the locations",
+  "old": "if (locs.length && !(narrator && level >= 2))",
+  "new": "if (locs.length)"
+ },
+ {
+  "id": "FC13",
+  "what": "trim level 3 keeps the agendas",
+  "old": "if (ag.length && !(narrator && level >= 3))",
+  "new": "if (ag.length)"
+ },
+ {
+  "id": "FC14",
+  "what": "the state budget is never applied",
+  "old": "if (!budget || out.stats.tokens <= budget) break;",
+  "new": "break;"
+ },
+ {
+  "id": "FC15",
+  "what": "a budget of 0 (off) still trims",
+  "old": "if (!budget || out.stats.tokens <= budget) break;",
+  "new": "if (false || out.stats.tokens <= budget) break;"
+ },
+ {
+  "id": "FC16",
+  "what": "the meter loses the share of the fixed rules",
+  "old": "parts.rules = Math.max(0, text.length - Object.values(parts).reduce((a, b) => a + b, 0));",
+  "new": "parts.rules = 0;"
+ },
+ {
+  "id": "FC17",
+  "what": "the meter shows a bar without a budget",
+  "old": "const bar = a.budget ?",
+  "new": "const bar = true ?"
+ },
+ {
+  "id": "FC18",
+  "what": "inject() does not record what it cost",
+  "old": "promptStats.state = built?.stats ?? null;",
+  "new": ""
+ },
+ {
+  "id": "FC19",
+  "what": "the token estimate is off",
+  "old": "Math.ceil(String(text ?? '').length / 4)",
+  "new": "Math.ceil(String(text ?? '').length / 3)"
+ },
+ {
+  "id": "FC20",
+  "what": "the focus window is ignored",
+  "old": "const recentChatText = (n) => (getContext().chat || []).slice(-n)",
+  "new": "const recentChatText = (n) => (getContext().chat || []).slice(0)"
+ },
+ {
+  "id": "FC21",
+  "what": "registry pins count while the registry module is off",
+  "old": "Object.entries(regActive(s) ? regGet().entities : {})",
+  "new": "Object.entries(regGet().entities)"
+ },
+ {
+  "id": "B1",
+  "what": "two bond bands share one short wording",
+  "old": "if (b >= 5) return 'hand-holding, sustained touch ok';",
+  "new": "if (b >= 5) return 'kissing ok';"
+ },
+ {
+  "id": "B2",
+  "what": "a stance is accepted for an NPC who is not in the reply",
+  "old": "if (!isPresent(name, [narr])) rej('STANDING_NOT_IN_TEXT'",
+  "new": "if (false) rej('STANDING_NOT_IN_TEXT'"
+ },
+ {
+  "id": "B3",
+  "what": "a reply can change any number of stances",
+  "old": "else if (standings >= STANDING_CAP)",
+  "new": "else if (false)"
+ },
+ {
+  "id": "B4",
+  "what": "a stance is not cut at 25 words",
+  "old": "const line = clipWords(standing, STANDING_WORDS);",
+  "new": "const line = standing;"
+ },
+ {
+  "id": "B5",
+  "what": "an unchanged stance counts as a change every time",
+  "old": "else if (norm(line) !== norm(cur.standing || ''))",
+  "new": "else if (true)"
+ },
+ {
+  "id": "B6",
+  "what": "the narrator is not told the stance",
+  "old": "const stance = (k) => (narrator && level < 3 && s.npcInfo[k]?.standing ?",
+  "new": "const stance = (k) => (narrator && level < 3 && false ?"
+ },
+ {
+  "id": "B7",
+  "what": "trim level 3 keeps the stance lines",
+  "old": "const stance = (k) => (narrator && level < 3 && s.npcInfo[k]?.standing ?",
+  "new": "const stance = (k) => (narrator && s.npcInfo[k]?.standing ?"
+ },
+ {
+  "id": "B8",
+  "what": "the extractor is not shown the existing stance lines",
+  "old": "        if (forExtractor && replyText) {\n            const lines = Object.values(s.npcInfo)",
+  "new": "        if (false) {\n            const lines = Object.values(s.npcInfo)"
+ },
+ {
+  "id": "B9",
+  "what": "the extractor is shown the stance of NPCs who are not in the reply",
+  "old": "n.standing && mentioned(replyText, n.name)",
+  "new": "n.standing"
+ },
+ {
+  "id": "B10",
+  "what": "a zero DC modifier is printed in the bond row",
+  "old": "on.dnd && dcModForBond(b.bond) ?",
+  "new": "on.dnd ?"
+ },
+ {
+  "id": "B11",
+  "what": "the answer schema has no standing field",
+  "old": "body: S, standing: S })) },",
+  "new": "body: S })) },"
+ },
+ {
+  "id": "B12",
+  "what": "the stance is dropped when the answer is read",
+  "old": "get(e, 'body'), get(e, 'standing', 'stance')];",
+  "new": "get(e, 'body')];"
+ },
+ {
+  "id": "B13",
+  "what": "the panel hides the stance",
+  "old": "${n.standing ? ` | Stance: ${esc(n.standing)}` : ''}",
+  "new": ""
+ },
+ {
+  "id": "B14",
+  "what": "the extractor is not told what a standing line is",
+  "old": "standing = ONE line, at most 25 words",
+  "new": "standing = a line"
+ },
+ {
+  "id": "B15",
+  "what": "an NPC without a bond loses the stance",
+  "old": "n.standing && !s.bonds[nk(n.name)] && level < 3 ?",
+  "new": "false ?"
+ },
+ {
+  "id": "A1",
+  "what": "manual edits are not replayed on the restore points (BUG-1 is back)",
+  "old": "if (JSON.stringify(EDIT_STORES.map((k) => st[k])) === sideBefore) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "A2",
+  "what": "side-store edits are replayed on old snapshots too",
+  "old": "=== sideBefore) {\n        for (const snap",
+  "new": "=== sideBefore || true) {\n        for (const snap"
+ },
+ {
+  "id": "A3",
+  "what": "the replayed edit is never stored in the restore point",
+  "old": "fn(copy); snap.s = core(copy);",
+  "new": "fn(copy);"
+ },
+ {
+  "id": "A4",
+  "what": "only the newest restore point gets the edit",
+  "old": "for (const snap of Object.values(st.snapshots)) {\n            try { const copy",
+  "new": "for (const snap of [st.snapshots[st.lastProcessedMesId]].filter(Boolean)) {\n            try { const copy"
+ },
+ {
+  "id": "O1",
+  "what": "a thread is accepted for an NPC who is not in the reply",
+  "old": "if (!isPresent(npc, [narr])) { rej('THREAD_NOT_IN_TEXT'",
+  "new": "if (false) { rej('THREAD_NOT_IN_TEXT'"
+ },
+ {
+  "id": "O2",
+  "what": "the user can own a thread",
+  "old": "if (!npc || isUser(npc)) { rej('THREAD_TARGET'",
+  "new": "if (!npc) { rej('THREAD_TARGET'"
+ },
+ {
+  "id": "O3",
+  "what": "the same thread can be opened twice",
+  "old": "if ([...open, ...justSettled].some((x) => nk(x.npc) === nk(npc) && sameThread(x.text, text))) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "O4",
+  "what": "an NPC can hold any number of threads",
+  "old": ".length >= THREAD_PER_NPC) {",
+  "new": ".length >= 999) {"
+ },
+ {
+  "id": "O5",
+  "what": "a reply can open any number of threads",
+  "old": "|| added >= THREAD_PER_TURN) {",
+  "new": "|| false) {"
+ },
+ {
+  "id": "O6",
+  "what": "there is no limit on open threads",
+  "old": "if (open.length >= THREAD_OPEN_MAX ||",
+  "new": "if (false ||"
+ },
+ {
+  "id": "O7",
+  "what": "thread text is not cut at 20 words",
+  "old": "const text = clipWords(textRaw, THREAD_WORDS);",
+  "new": "const text = String(textRaw || '').trim();"
+ },
+ {
+  "id": "O8",
+  "what": "an already settled thread can be settled again",
+  "old": "const t = s.threads.find((x) => x.id === id && x.status === 'open');",
+  "new": "const t = s.threads.find((x) => x.id === id);"
+ },
+ {
+  "id": "O9",
+  "what": "settled threads pile up forever",
+  "old": "if (settled.length > THREAD_KEEP_RESOLVED) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "O10",
+  "what": "an unknown thread kind is kept as written",
+  "old": "kind: THREAD_KINDS.includes(kindRaw) ? kindRaw : 'promise', text,",
+  "new": "kind: kindRaw, text,"
+ },
+ {
+  "id": "O11",
+  "what": "the narrator is told settled threads too",
+  "old": "        const open = openThreads(s);\n        if (narrator && level < 3) {",
+  "new": "        const open = (s.threads || []);\n        if (narrator && level < 3) {"
+ },
+ {
+  "id": "O12",
+  "what": "trim level 3 keeps the threads",
+  "old": "if (narrator && level < 3) {\n            const mine",
+  "new": "if (narrator) {\n            const mine"
+ },
+ {
+  "id": "O13",
+  "what": "the extractor is shown threads of NPCs who are not in the reply",
+  "old": "open.filter((t) => mentioned(replyText, t.npc)).slice(0, 12)",
+  "new": "open.slice(0, 12)"
+ },
+ {
+  "id": "O14",
+  "what": "an NPC with only an open thread can never be in focus",
+  "old": "...Object.values(s.levels?.party || {}), ...owners]",
+  "new": "...Object.values(s.levels?.party || {})]"
+ },
+ {
+  "id": "O15",
+  "what": "a party member with nothing else recorded can never be in focus",
+  "old": "...Object.values(s.levels?.party || {}), ...owners]",
+  "new": "...owners]"
+ },
+ {
+  "id": "O16",
+  "what": "the cast does not put in-focus characters first",
+  "old": "(b.inFocus === true) - (a.inFocus === true) || ",
+  "new": ""
+ },
+ {
+  "id": "O17",
+  "what": "the cast list is not capped",
+  "old": "return rows.slice(0, 40);",
+  "new": "return rows;"
+ },
+ {
+  "id": "O18",
+  "what": "the cast shows with every module off",
+  "old": "['bonds', 'agendas', 'threads', 'registry', 'levels'].some((m) => modulesOf(s)[m]) && ",
+  "new": ""
+ },
+ {
+  "id": "O19",
+  "what": "thread edit buttons appear in the per-message block",
+  "old": "${ed ? `<span class=\"ff5vst_x\" data-act=\"thread-done\"",
+  "new": "${true ? `<span class=\"ff5vst_x\" data-act=\"thread-done\""
+ },
+ {
+  "id": "O20",
+  "what": "a name with markup reaches the cast unescaped",
+  "old": "<summary><b>${esc(r.name)}</b>${tags}",
+  "new": "<summary><b>${r.name}</b>${tags}"
+ },
+ {
+  "id": "O21",
+  "what": "broken thread reports are no longer dropped",
+  "old": "if (status === 'resolved' ? !id : !npc || !text) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "I1",
+  "what": "the Cast chips have no style",
+  "old": ".ff5vst_castchip { font-size: 11px; padding: 0 7px;",
+  "new": ".ff5vst_castchipx { font-size: 11px; padding: 0 7px;",
+  "file": "style.css"
+ },
+ {
+  "id": "I2",
+  "what": "a plan keeps running while the NPC is in the scene",
+  "old": "if (isPresent(a.name, seen)) { a.sceneRun = (a.sceneRun || 0) + 1; continue; }",
+  "new": "if (isPresent(a.name, seen)) { continue; }"
+ },
+ {
+  "id": "I3",
+  "what": "an overtaken plan is never dropped",
+  "old": "if ((a.sceneRun || 0) >= AGENDA_SCENE_RUN) {",
+  "new": "if (false) {"
+ },
+ {
+  "id": "I4",
+  "what": "a short visit already drops the plan",
+  "old": "(a.sceneRun || 0) >= AGENDA_SCENE_RUN)",
+  "new": "(a.sceneRun || 0) >= 1)"
+ },
+ {
+  "id": "I5",
+  "what": "the scene counter never resets",
+  "old": "            a.sceneRun = 0;\n            a.step = Math.min(a.max, a.step + 1);",
+  "new": "            a.step = Math.min(a.max, a.step + 1);"
+ },
+ {
+  "id": "I6",
+  "what": "an activity is not stamped with its turn",
+  "old": "activity: (m.args[2] || '').slice(0, 120), turn };",
+  "new": "activity: (m.args[2] || '').slice(0, 120) };"
+ },
+ {
+  "id": "I7",
+  "what": "the narrator reads the plan of an NPC in the scene",
+  "old": "!(narrator && (a.done || scene?.has(k)))",
+  "new": "!(narrator && a.done)"
+ },
+ {
+  "id": "I8",
+  "what": "the narrator reads finished plans",
+  "old": "!(narrator && (a.done || scene?.has(k)))",
+  "new": "!(narrator && scene?.has(k))"
+ },
+ {
+  "id": "I9",
+  "what": "the scene counts the last thirty messages",
+  "old": "const SCENE_WINDOW = 3;",
+  "new": "const SCENE_WINDOW = 30;"
+ },
+ {
+  "id": "I10",
+  "what": "the agendas list does not say a plan is on hold",
+  "old": " : scene?.has(k) ? ' <span class=\"ff5vst_muted\">· on hold while in the scene</span>' : '';",
+  "new": " : '';"
+ },
+ {
+  "id": "I11",
+  "what": "the Cast header says never updated again",
+  "old": "stamp: (s) => { const rows = castRows(s);",
+  "new": "stamp: (s) => { return undefined; const rows = castRows(s);"
+ },
+ {
+  "id": "I12",
+  "what": "every Cast card starts closed",
+  "old": "?? (r.onScreen === true || r.inFocus === true);",
+  "new": "?? false;"
+ },
+ {
+  "id": "I13",
+  "what": "the Cast does not say the plan is on hold",
+  "old": "${r.onScreen ? 'Plan on hold while in the scene' : 'Plan'}",
+  "new": "${'Plan'}"
+ },
+ {
+  "id": "I14",
+  "what": "the Cast does not say how old an activity is",
+  "old": "${r.where.turn ? ` <em>t${r.where.turn}</em>` : ''}",
+  "new": ""
+ },
+ {
+  "id": "I15",
+  "what": "the settled threads block starts open",
+  "old": "${uiOpen.get('threads:settled') ? ' open' : ''}",
+  "new": "${' open'}"
+ },
+ {
+  "id": "I16",
+  "what": "a just-settled thread can be opened again at once",
+  "old": "[...open, ...justSettled].some(",
+  "new": "open.some("
+ },
+ {
+  "id": "I17",
+  "what": "settled threads never expire",
+  "old": "    s.threads = s.threads.filter((x) => x.status === 'open' || turn - (x.resolvedTurn ?? turn) <= THREAD_SETTLED_TURNS);\n",
+  "new": ""
+ },
+ {
+  "id": "I18",
+  "what": "ten settled threads are kept",
+  "old": "const THREAD_KEEP_RESOLVED = 5;",
+  "new": "const THREAD_KEEP_RESOLVED = 10;"
+ },
+ {
+  "id": "I19",
+  "what": "there is no way to clear settled threads",
+  "old": "${ed ? '<div class=\"ff5vst_ctrls\"><button class=\"ff5vst_btn_s\" data-act=\"thread-clear\">Clear settled</button></div>' : ''}",
+  "new": ""
+ },
+ {
+  "id": "I20",
+  "what": "an overtaken plan reads as a completed one",
+  "old": "${a.superseded ? `plan \"${a.agenda}\" was overtaken` : `completed \"${a.agenda}\"`}",
+  "new": "completed \"${a.agenda}\""
+ },
+ {
+  "id": "IDN1",
+  "what": "any-case exact match no longer beats a shorter fit",
+  "old": "const exact = uniq.find((n) => n.toLowerCase() === t.toLowerCase());",
+  "new": "const exact = uniq.find((n) => n === t);",
+  "file": "util.js"
+ },
+ {
+  "id": "IDN2",
+  "what": "the tracker merges a longer form of a known name by itself",
+  "old": "(longer && nt.every((w) => rt.includes(w)))",
+  "new": "(true && nt.every((w) => rt.includes(w)))",
+  "file": "util.js"
+ },
+ {
+  "id": "IDN3",
+  "what": "a name that fits several characters is guessed",
+  "old": "return fits.length === 1 ? { name: fits[0] } : fits.length > 1 ? { ambiguous: true } : {};",
+  "new": "return fits.length >= 1 ? { name: fits[0] } : {};",
+  "file": "util.js"
+ },
+ {
+  "id": "IDN4",
+  "what": "a merge the user made is ignored",
+  "old": "const found = matchName(via || t,",
+  "new": "const found = matchName(t,"
+ },
+ {
+  "id": "IDN5",
+  "what": "a merge into a character who is gone is dropped",
+  "old": "return found.name || found.ambiguous ? found : via ? { name: via } : {};",
+  "new": "return found.name || found.ambiguous ? found : {};"
+ },
+ {
+  "id": "IDN6",
+  "what": "names introduced earlier in the same reply are not counted",
+  "old": "const found = resolveNpc(s, raw, aliases, [...extra, ...Object.values(ignored).map((i) => i.name)]);",
+  "new": "const found = resolveNpc(s, raw, aliases, [...Object.values(ignored).map((i) => i.name)]);"
+ },
+ {
+  "id": "IDN7",
+  "what": "the reports are not resolved at all",
+  "old": "const markers = resolveMarkerNames(s, parsed.markers, {",
+  "new": "const markers = parsed.markers; const unusedNames = resolveMarkerNames(s, parsed.markers, {"
+ },
+ {
+  "id": "IDN8",
+  "what": "a name that fits several characters is kept",
+  "old": "if (found.ambiguous) { rej('NAME_AMBIGUOUS'",
+  "new": "if (false) { rej('NAME_AMBIGUOUS'"
+ },
+ {
+  "id": "IDN9",
+  "what": "ignored characters are recorded anyway",
+  "old": "        if (ignored[nk(name)] || ignored[nk(raw)]) { dropped.add(name); continue; }\n",
+  "new": ""
+ },
+ {
+  "id": "IDN10",
+  "what": "a removed character does not own their short forms",
+  "old": "[...extra, ...Object.values(ignored).map((i) => i.name)]",
+  "new": "[...extra]"
+ },
+ {
+  "id": "IDN11",
+  "what": "a rename leaves no note",
+  "old": "for (const [from, to] of renamed) notes.push(",
+  "new": "for (const [from, to] of []) notes.push("
+ },
+ {
+  "id": "IDN12",
+  "what": "resolving a name changes the cached report",
+  "old": "out.push({ ...m, args: m.args.map((a, j) => (j === i ? name : a)) });",
+  "new": "m.args[i] = name; out.push(m);"
+ },
+ {
+  "id": "IDN13",
+  "what": "the thread owner is looked up in the wrong place",
+  "old": "THREAD: 1,",
+  "new": "THREAD: 0,"
+ },
+ {
+  "id": "IDN14",
+  "what": "party reports are not resolved",
+  "old": "CARE: 0, PARTY: 0 };",
+  "new": "CARE: 0 };"
+ },
+ {
+  "id": "IDN15",
+  "what": "the user's own name can be rewritten into an NPC",
+  "old": "if (!raw || isUser(raw)) { out.push(m); continue; }",
+  "new": "if (!raw) { out.push(m); continue; }"
+ },
+ {
+  "id": "IDN16",
+  "what": "commits do not pass the merge and ignore stores",
+  "old": "            aliases: st.aliases, ignored: st.ignored,\n",
+  "new": ""
+ },
+ {
+  "id": "IDN17",
+  "what": "the registry matcher stops accepting a longer form",
+  "old": "export const regMatchName = (raw, names) => matchName(raw, names);",
+  "new": "export const regMatchName = (raw, names) => matchName(raw, names, { longer: false });",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG1",
+  "what": "a merge leaves no alias for later reports",
+  "old": "    s.aliases[fk] = to;\n",
+  "new": "\n"
+ },
+ {
+  "id": "MRG2",
+  "what": "older aliases are not re-pointed",
+  "old": "for (const [k, v] of Object.entries(s.aliases)) if (nk(v) === fk) s.aliases[k] = to;",
+  "new": ""
+ },
+ {
+  "id": "MRG3",
+  "what": "the merged-away bond overwrites the kept one",
+  "old": "b.history = [...(a.history || []), ...(b.history || [])].slice(-10);",
+  "new": "Object.assign(b, { ...a, name: to });"
+ },
+ {
+  "id": "MRG4",
+  "what": "the bond histories are not combined",
+  "old": "b.history = [...(a.history || []), ...(b.history || [])].slice(-10);",
+  "new": ""
+ },
+ {
+  "id": "MRG5",
+  "what": "the older location can win",
+  "old": "if ((a.turn ?? 0) > (b.turn ?? 0)) Object.assign(b, { ...a, name: to });",
+  "new": "if (true) Object.assign(b, { ...a, name: to });"
+ },
+ {
+  "id": "MRG6",
+  "what": "an unfinished plan is lost in a merge",
+  "old": "if (b.done && !a.done) Object.assign(b, { ...a, name: to });",
+  "new": ""
+ },
+ {
+  "id": "MRG7",
+  "what": "status gaps are not filled in a merge",
+  "old": "if (k !== 'name' && (b[k] === undefined || b[k] === '')) b[k] = v;",
+  "new": ""
+ },
+ {
+  "id": "MRG8",
+  "what": "thoughts keep the old name",
+  "old": "for (const t of s.thoughts || []) if (nk(t.npc) === fk) t.npc = to;",
+  "new": ""
+ },
+ {
+  "id": "MRG9",
+  "what": "threads keep the old name",
+  "old": "for (const t of s.threads || []) if (nk(t.npc) === fk) t.npc = to;",
+  "new": ""
+ },
+ {
+  "id": "MRG10",
+  "what": "the party entry is not merged",
+  "old": "if (s.levels?.party) move(s.levels.party, () => {});",
+  "new": ""
+ },
+ {
+  "id": "MRG11",
+  "what": "a merge is refused in an older state without the target",
+  "old": "const to = names.get(tk) ?? (from ? String(intoName ?? '').trim() : '');",
+  "new": "const to = names.get(tk);"
+ },
+ {
+  "id": "MRG12",
+  "what": "shorter forms are no longer suggested as duplicates",
+  "old": "if (at.length && at.length < bt.length && at.every((w) => bt.includes(w)))",
+  "new": "if (false)"
+ },
+ {
+  "id": "MRG13",
+  "what": "a merged pair is suggested again",
+  "old": "if (ak === bk || s.aliases?.[ak] || s.aliases?.[bk]) continue;",
+  "new": "if (ak === bk) continue;"
+ },
+ {
+  "id": "MRG14",
+  "what": "there is no limit on suggested duplicates",
+  "old": "return out.slice(0, 5);",
+  "new": "return out;"
+ },
+ {
+  "id": "MRG15",
+  "what": "an export loses the merges and removals",
+  "old": ", aliases: jclone(full.aliases || {}), ignored: jclone(full.ignored || {}) };",
+  "new": " };"
+ },
+ {
+  "id": "MRG16",
+  "what": "an import loses the merges",
+  "old": "next.aliases = isObj(obj.aliases) ? obj.aliases : {};",
+  "new": "next.aliases = {};"
+ },
+ {
+  "id": "MRG17",
+  "what": "a registry merge does not fill gaps",
+  "old": "if (f !== 'key_facts' && (b.fields[f] === undefined || b.fields[f] === '') && v !== undefined && v !== '') b.fields[f] = v;",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG18",
+  "what": "relationships keep pointing at the merged-away entry",
+  "old": "if (rel[k] === from) rel[k] = into;",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG19",
+  "what": "a relationship with themselves survives a merge",
+  "old": "        if (people[0] === people[1]) return false; // a relationship with themselves\n",
+  "new": "",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG20",
+  "what": "the registry ignores the user's merges",
+  "old": "const shown = aliases[nameKey(rawName)] ?? rawName;",
+  "new": "const shown = rawName;",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG21",
+  "what": "the registry records removed characters",
+  "old": "if (ignored[nameKey(shown)] || matchName(shown, Object.values(ignored).map((i) => i.name)).name) {",
+  "new": "if (false) {",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG22",
+  "what": "a removed character is still offered as known",
+  "old": "n && !s?.ignored?.[nameKey(n)]",
+  "new": "n",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG23",
+  "what": "an extraction pass does not pass the merges on",
+  "old": "{ aliases: tracked.aliases, ignored: tracked.ignored }",
+  "new": "{}",
+  "file": "registry.js"
+ },
+ {
+  "id": "MRG24",
+  "what": "the cards lose the Merge button",
+  "old": "<button class=\"ff5vst_btn_s\" data-act=\"npc-merge-ask\" data-k=\"${esc(r.key)}\" title=\"This is the same character as another entry\">Merge into…</button>",
+  "new": ""
+ },
+ {
+  "id": "MRG25",
+  "what": "the Cast never suggests a duplicate",
+  "old": "const dupes = possibleDuplicates(s).map((d)",
+  "new": "const dupes = [].map((d)"
+ },
+ {
+  "id": "IGN1",
+  "what": "removing a character leaves their bond",
+  "old": "for (const store of [s.bonds, s.agendas, s.npcLocations, s.npcInfo]) delete store[k];",
+  "new": "for (const store of [s.agendas, s.npcLocations, s.npcInfo]) delete store[k];"
+ },
+ {
+  "id": "IGN2",
+  "what": "removing a character leaves their thoughts",
+  "old": "s.thoughts = (s.thoughts || []).filter((t) => nk(t.npc) !== k);",
+  "new": ""
+ },
+ {
+  "id": "IGN3",
+  "what": "removing a character leaves their threads",
+  "old": "s.threads = (s.threads || []).filter((t) => nk(t.npc) !== k);",
+  "new": ""
+ },
+ {
+  "id": "IGN4",
+  "what": "the removal is not remembered",
+  "old": "s.ignored[k] = { name: shown, turn: s.turn };",
+  "new": ""
+ },
+ {
+  "id": "IGN5",
+  "what": "an empty name can be removed",
+  "old": "if (!k || !shown) return { ok: false, error: 'Pick a character.' };",
+  "new": ""
+ },
+ {
+  "id": "IGN6",
+  "what": "the party is emptied by a removal",
+  "old": "for (const store of [s.bonds, s.agendas, s.npcLocations, s.npcInfo]) delete store[k];",
+  "new": "for (const store of [s.bonds, s.agendas, s.npcLocations, s.npcInfo, s.levels.party]) delete store[k];"
+ },
+ {
+  "id": "IGN7",
+  "what": "the Bonds remove button forgets the decision",
+  "old": "case 'bond-del': removeNpcAsked(k); break;",
+  "new": "case 'bond-del': saveMutation((s) => { delete s.bonds[k]; }); break;"
+ },
+ {
+  "id": "IGN8",
+  "what": "removing does not ask first",
+  "old": "if (typeof confirm === 'function' && !confirm(`Remove \"${name}\" everywhere?",
+  "new": "if (false) !confirm(`Remove \"${name}\" everywhere?"
+ },
+ {
+  "id": "IGN9",
+  "what": "removing leaves the registry entry",
+  "old": "if (regResolveName(reg, name)) { regDeleteEntity(reg, regResolveName(reg, name)); regSave(reg); regInject(); }",
+  "new": ""
+ },
+ {
+  "id": "IGN10",
+  "what": "the Cast has no Remove button",
+  "old": "<button class=\"ff5vst_btn_s\" data-act=\"npc-remove\" data-k=\"${esc(r.key)}\" title=\"Not a character, or not wanted: remove and ignore\">Remove</button>",
+  "new": ""
+ },
+ {
+  "id": "IGN11",
+  "what": "there is no way to un-ignore",
+  "old": "case 'npc-unignore': saveMutation((s) => { delete s.ignored[k]; }); break;",
+  "new": ""
+ },
+ {
+  "id": "IGN12",
+  "what": "the Ignored list is hidden",
+  "old": "const ignored = ignoredList.length ? `<div",
+  "new": "const ignored = false ? `<div"
+ },
+ {
+  "id": "IGN13",
+  "what": "the Cast disappears when only removed characters are left",
+  "old": "(castRows(s).length > 0 || Object.keys(s.ignored || {}).length > 0) }",
+  "new": "castRows(s).length > 0 }"
+ },
+ {
+  "id": "IGN14",
+  "what": "removed names are shown unescaped",
+  "old": "<span class=\"ff5vst_ign\">${esc(i.name)}<span",
+  "new": "<span class=\"ff5vst_ign\">${i.name}<span"
+ }
+]

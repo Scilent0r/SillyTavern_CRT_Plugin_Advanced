@@ -1,5 +1,5 @@
 /**
- * FF5 Verified State Tracker (VST) v0.16.0
+ * FF5 Verified State Tracker (VST) v0.25.0
  * "The model narrates. A second call fills a forced template. The plugin disposes."
  *
  * Architecture
@@ -15,9 +15,15 @@
  *  State lives in chat metadata, with per-message snapshots for swipe / edit / delete rollback.
  *  RPG LEVELS (opt-in module "levels"): the extractor only classifies fights and work; the engine alone computes levels and XP
  *                   (combat is the main source, work is tiny and capped, quests pay nothing, levels never drop by game mechanics).
+ *  CHARACTER REGISTRY (opt-in module "registry", absorbed from the standalone Character Registry Tracker): a fact sheet per character,
+ *                   relationships between characters and world notes, filled by its own extractor call every N messages and always injected.
+ *                   It is a knowledge base kept in the chat file (not rolled back by swipes), see the block "Character registry" below.
  */
 import { getContext, extension_settings } from '../../../extensions.js';
 import { eventSource, event_types, extension_prompt_roles, extension_prompt_types, saveSettingsDebounced } from '../../../../script.js';
+import { esc, isObj, asArr, clamp, withTimeout, newDebug, row, chk, nin, sel, grp, matchName, nameTokens, extractJsonObjectLoose } from './util.js';
+import { REG_DEFAULTS, regActive, regPlan, regResolveName, regMergeEntity, regDeleteEntity, bindRegistryHost, bindRegistryActions, registrySettingsHtml, bindRegistrySettings, regGet, regSave, regEmpty, regInject, regSchedule, regOnChatChanged, regMigrateSettings, regWarnOldPlugin, regRerender, regDebug, regBadge, regStamp, registryBody, regHoldRender } from './registry.js';
+export * from './registry.js';
 
 const MODULE_NAME = 'ff5_verified_tracker';
 const EXT_PROMPT_KEY = 'FF5_VST_STATE';
@@ -35,20 +41,22 @@ const DEFAULT_SETTINGS = {
     // extractor
     profileId: '',          // '' = current connection (generateRaw); otherwise a Connection Manager profile id
     temperature: 0.2,
-    maxTokens: 1600,
-    retries: 1,             // extra attempts after the first
+    maxTokens: 2048,        // reasoning tokens count toward this on reasoning models (Basalt / Muse Glimmer), so the JSON itself needs headroom
+    retries: 2,             // extra attempts after the first (retries get a larger token budget and a stricter prompt)
     contextMessages: 1,     // earlier AI replies sent to the extractor as context
     timeoutSec: 150,
-    useSchema: false,       // ask the API for strict JSON-schema output (current connection only)
+    useSchema: true,        // ask the API for JSON-schema output (current connection only; falls back automatically when unsupported)
     stripStray: true,       // remove state blocks the main model wrote anyway
     waitBeforeSend: true,   // hold the next generation until the pending extraction commits
     ui: { events: true, msgBlock: 'always' }, // panel display preferences (global): the "This turn" dropdown, the block under each reply
+    focus: { mode: 'focus', recent: 8, notebookFull: 6, budget: 2500 }, // what the narrator ledger lists: see "Focus" below
+    registry: { ...REG_DEFAULTS }, // module "registry": global settings (defaults live in registry.js)
     levelDefaults: { pace: 1, activityCap: 0.05, partyShare: 0.6, numbersInProse: false, combatMult: 1, gapPower: 1.2, gapMax: 10 }, // RPG levels: defaults for chats that have no settings of their own
 };
 
-export const MODULES = ['bonds', 'inventory', 'notebook', 'agendas', 'thoughts', 'dnd', 'physics', 'factions', 'quests', 'levels'];
+export const MODULES = ['bonds', 'inventory', 'notebook', 'threads', 'agendas', 'thoughts', 'dnd', 'physics', 'factions', 'quests', 'levels', 'registry'];
 /** Modules that start OFF. Every other module starts ON (a missing key means on), so an opt-in module must be tested with === true. */
-const OPT_IN = ['levels'];
+const OPT_IN = ['levels', 'registry'];
 const isOn = (modules, m) => (OPT_IN.includes(m) ? modules?.[m] === true : modules?.[m] !== false);
 const PANEL_MODULES = MODULES.filter((m) => m !== 'dnd'); // 'dnd' is the global "Dice system" extension setting
 
@@ -56,22 +64,42 @@ const PANEL_MODULES = MODULES.filter((m) => m !== 'dnd'); // 'dnd' is the global
 /* Small helpers                                                       */
 /* ------------------------------------------------------------------ */
 
-const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const norm = (s) => String(s ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim();
 const nk = (s) => norm(s).replace(/\s+/g, '_');
 const sign = (n) => (n > 0 ? `+${n}` : `${n}`);
 const jclone = (o) => JSON.parse(JSON.stringify(o));
 const str = (v) => (v == null ? '' : String(v)).replace(/\s+/g, ' ').trim();
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const isObj = (e) => !!e && typeof e === 'object' && !Array.isArray(e);
-const asArr = (v) => (Array.isArray(v) ? v : v == null || v === '' ? [] : [v]);
-
-function withTimeout(promise, ms, label) {
-    let t;
-    const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label || 'operation'} timed out after ${Math.round(ms / 1000)}s`)), ms); });
-    return Promise.race([promise, timer]).finally(() => clearTimeout(t));
+/**
+ * "the player" / "player character" -> the user's name, in text that reaches the narrator or is stored as state. The narrator copies the words
+ * it is given, so one stray "the player" in the ledger turns up in the story. A bare "player" stays ("chess player", "piano player").
+ */
+export function scrubUser(text, name) {
+    const n = String(name ?? '').trim();
+    if (!n || /^the player$/i.test(n)) return text;
+    return String(text ?? '')
+        .replace(/\b(?:the\s+)?player\s+character\b/gi, () => n)
+        .replace(/\bthe\s+player\b(?!\s+piano)/gi, () => n);
 }
+/** Our own static prompt text names the user's character instead of "the player": the extractor copies wording into the free text it writes. */
+export function userRole(text, name) {
+    const n = String(name ?? '').trim() || 'the user';
+    return String(text ?? '').replace(/\bthe player character\b/gi, () => n).replace(/\bplayer character\b/gi, () => n).replace(/\bthe player\b/gi, () => n).replace(/\bplayer\b/gi, () => n);
+}
+const THREAD_WORDS = 20;
+const THREAD_PER_NPC = 4;
+const THREAD_PER_TURN = 3;
+const THREAD_OPEN_MAX = 30;
+const THREAD_KEEP_RESOLVED = 5;
+const THREAD_SETTLED_TURNS = 30; // a settled thread is forgotten after this many replies
+const THREAD_RECENT_DUP = 10; // ...and until then it stops the same promise from being opened again
+const THREAD_ICON = { promise: '🤝', debt: '💰', secret: '🤫', request: '❓' };
+const AGENDA_SCENE_RUN = 3; // replies in the scene after which an unfinished plan counts as overtaken
+const STANDING_WORDS = 25;
+const STANDING_CAP = 3;
+/** At most n words (a line the model wrote too long is cut, not rejected). */
+export const clipWords = (text, n) => { const w = String(text ?? '').trim().split(/\s+/).filter(Boolean); return w.length > n ? `${w.slice(0, n).join(' ')}…` : w.join(' '); };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 
 function hashStr(str_) {
     let h = 5381;
@@ -110,7 +138,7 @@ const getChatKey = () => { try { return String(getContext().chatId ?? ''); } cat
 
 /** Stores that live BESIDE the state and survive rollback: per-message snapshots, cached extractions, pre-rolled checks, rolls the user removed,
  * and the user's level edits / fixed NPC levels (kept here because settings are restored from snapshots on rollback). */
-export const STORES = ['snapshots', 'cache', 'preflight', 'dismissed', 'levelEdits', 'levelCodex'];
+export const STORES = ['snapshots', 'cache', 'preflight', 'dismissed', 'levelEdits', 'levelCodex', 'levelDisguise', 'aliases', 'ignored'];
 const keepStores = (st, ...drop) => Object.fromEntries(STORES.filter((k) => !drop.includes(k)).map((k) => [k, st[k]]));
 
 export function emptyState(prevSettings) {
@@ -124,6 +152,8 @@ export function emptyState(prevSettings) {
         bonds: {},
         inventory: { items: [], titles: [], skills: [], status: [] },
         gmNotebook: [],
+        threads: [],
+        threadSeq: 0,
         agendas: {},
         npcInfo: {},
         factions: {},
@@ -142,6 +172,9 @@ export function emptyState(prevSettings) {
         dismissed: {},   // roll id -> 1: rolls the user removed; rebuilds and swipes never log them again
         levelEdits: {},  // id -> { id, atTurn, target, level, xpPct }: the user's level edits (replayed after rollbacks / rebuilds)
         levelCodex: {},  // name key -> { name, lo, hi }: NPC / foe levels fixed by the user
+        aliases: {},     // name key -> the name it was merged into (the user's merges: later reports under the old spelling land on the right character)
+        ignored: {},     // name key -> { name, turn }: characters the user removed; nothing reported about them is recorded again (Cast > Ignored lists them)
+        levelDisguise: {}, // 'player' | party / foe key -> { level, label, hide }: what others perceive (the real level is never changed)
         settings: prevSettings ? jclone(prevSettings) : { modules },
     };
 }
@@ -205,12 +238,72 @@ export function dcModForBond(b) {
 }
 
 /** Physical-affection gate from the Relationships RPG prompt. */
+/** The same rule as gateFor, in fewer words for the narrator ledger. */
+export function gateShort(b) {
+    if (b >= 12) return 'intimacy ok';
+    if (b >= 8) return 'kissing ok';
+    if (b >= 5) return 'hand-holding, sustained touch ok';
+    if (b >= 2) return 'hug / brief shoulder touch only';
+    return 'no affectionate touch';
+}
 export function gateFor(b) {
     if (b >= 12) return 'full intimacy allowed';
     if (b >= 8) return 'romantic kissing allowed';
     if (b >= 5) return 'hand-holding / sustained touch allowed';
     if (b >= 2) return 'friendly hug / brief shoulder touch only';
     return 'no affectionate touch';
+}
+
+/* ---------- open threads: promises, debts, secrets and requests that belong to a named NPC ---------- */
+
+const sameThread = (a, b) => {
+    const x = tokens(a);
+    const y = tokens(b);
+    if (!x.size || !y.size) return norm(a) === norm(b);
+    let shared = 0;
+    for (const w of x) if (y.has(w)) shared++;
+    return shared / Math.min(x.size, y.size) >= 0.75;
+};
+export const openThreads = (s) => (s.threads || []).filter((t) => t.status === 'open');
+
+/**
+ * Reports from the extractor become threads (new ones need the NPC to be in this reply; a settled one needs its id). Bounded: 4 open per NPC,
+ * 3 new per reply, 30 open in all, the 10 newest settled ones are kept.
+ */
+export function applyThreads(s, markers, { turn, narr, isUser, events, rej }) {
+    s.threads ??= [];
+    s.threadSeq ??= 0;
+    let added = 0;
+    for (const m of markers) {
+        if (m.key !== 'THREAD') continue;
+        const [id, npc, kindRaw, textRaw, status] = m.args;
+        if (status === 'resolved') {
+            const t = s.threads.find((x) => x.id === id && x.status === 'open');
+            if (!t) { rej('THREAD_UNKNOWN', `"${id}" is not an open thread`); continue; }
+            t.status = 'resolved';
+            t.resolvedTurn = turn;
+            events.push(`thread settled: ${t.npc} (${t.kind}) — ${t.text}`);
+            continue;
+        }
+        if (!npc || isUser(npc)) { rej('THREAD_TARGET', `"${npc}" is not an NPC`); continue; }
+        if (!isPresent(npc, [narr])) { rej('THREAD_NOT_IN_TEXT', `${npc} is not in the reply`); continue; }
+        const text = clipWords(textRaw, THREAD_WORDS);
+        if (!text) continue;
+        const open = openThreads(s);
+        const justSettled = s.threads.filter((x) => x.status === 'resolved' && turn - (x.resolvedTurn ?? 0) <= THREAD_RECENT_DUP);
+        if ([...open, ...justSettled].some((x) => nk(x.npc) === nk(npc) && sameThread(x.text, text))) { rej('THREAD_DUPLICATE', `${npc}: that thread is already open or was just settled`); continue; }
+        if (open.filter((x) => nk(x.npc) === nk(npc)).length >= THREAD_PER_NPC) { rej('THREAD_CAP', `${npc} already has ${THREAD_PER_NPC} open threads: settle one first`); continue; }
+        if (open.length >= THREAD_OPEN_MAX || added >= THREAD_PER_TURN) { rej('THREAD_CAP', 'too many threads at once'); continue; }
+        s.threads.push({ id: `t${++s.threadSeq}`, npc: String(npc).trim(), kind: THREAD_KINDS.includes(kindRaw) ? kindRaw : 'promise', text, status: 'open', turn });
+        added++;
+        events.push(`thread: ${npc} (${THREAD_KINDS.includes(kindRaw) ? kindRaw : 'promise'}) — ${text}`);
+    }
+    s.threads = s.threads.filter((x) => x.status === 'open' || turn - (x.resolvedTurn ?? turn) <= THREAD_SETTLED_TURNS);
+    const settled = s.threads.filter((x) => x.status === 'resolved');
+    if (settled.length > THREAD_KEEP_RESOLVED) {
+        const gone = new Set(settled.slice(0, settled.length - THREAD_KEEP_RESOLVED));
+        s.threads = s.threads.filter((x) => !gone.has(x));
+    }
 }
 
 /** The titles / skills / statuses that apply to a task area, with where each comes from (kind: title | skill | status). */
@@ -223,6 +316,7 @@ export function modBreakdown(s, domain) {
             if ((ed === 'any' || ed === d) && e.mod) out.push({ name: e.name, kind, mod: e.mod });
         }
     }
+    if (WOUND_DOMAINS.includes(d) && woundsOn(s) && woundMod(s.levels?.player)) out.push({ name: WOUND_NAMES[woundOf(s.levels.player)], kind: 'wound', mod: woundMod(s.levels.player) });
     return out;
 }
 /** Buffs add up to at most +2, debuffs to at most -2. */
@@ -250,7 +344,7 @@ export const isWin = (tier) => /success/i.test(String(tier));
 export function resolveRoll(s, { roll, dc, domain, target, player, who, actorRank, targetRank }) {
     const tb = player && target ? s.bonds[nk(target)] : null;
     const dcMod = tb ? dcModForBond(tb.bond) : 0;
-    const mods = player ? modsFor(s, domain) : 0;
+    const mods = player ? modsFor(s, domain) : npcWoundMod(s, who, normDomain(domain));
     // combat checks also weigh the LEVELS of both sides (and the allies / foes around them) when the level system is on
     const dom = normDomain(domain);
     const lvlDom = dom === 'combat' || ((dom === 'stealth' || dom === 'physical') && levelCfg(s).levelDomains === 'wide');
@@ -336,20 +430,10 @@ export const OUTCOME_IDS = ['defeated', 'escaped', 'ongoing', 'lost'];
 export const PLAYER_ROLE_IDS = ['main', 'assist', 'bystander'];
 export const ACTIVITY_KINDS = ['craft', 'trade', 'study', 'training', 'labor'];
 
-const PART_MULT = { main: 1, assist: 0.5, bystander: 0 };
-const OUTCOME_MULT = { defeated: 1, escaped: 0.15, ongoing: 0, lost: 0 };
-const KILL_DECAY = [1, 1, 0.75, 0.5, 0.25, 0]; // n-th kill of the same unnamed kind inside the window
-const KILL_WINDOW = 20;                        // turns
-const MAX_KILLS_PER_TURN = 6;
-const MAX_ACTIVITIES_PER_TURN = 2;
-const ACTIVITY_UNIT = 0.005;                   // one qualifying activity = 0.5% of the level's XP
 const MAX_FOES = 60;
 export const PARTY_MAX = 6;
-/** Story-confirmed growth of named foes: the share of their level one event adds (at least +1), the quiet time between events, the lifetime ceiling. */
-const GROWTH_STEP = { training: 0.04, battle: 0.06, power_up: 0.15 };
-export const GROWTH_REASONS = Object.keys(GROWTH_STEP);
-const GROWTH_COOLDOWN = 15;  // turns between two growth events of one foe
-const GROWTH_MAX_RATIO = 2;  // a foe can at most double from the level it was first met at
+/** The reasons the story can give for a named foe growing stronger. How much each adds is a setting (growTrainingPct, ...). */
+export const GROWTH_REASONS = ['training', 'battle', 'power_up'];
 export const AUTO_GAP = 0.5;                   // a foe below 50% of the actor's level is trivial: the friendly side wins automatically
 const SUPPORT_MAX = 3;                         // each helpful ally eases a combat check by 1, up to this
 const OUTNUMBER_MAX = 3;                       // each foe beyond your side's size hardens it by 1, up to this
@@ -366,6 +450,16 @@ const FOE_EASE_MAX = 3;                        // a foe never gets more than thi
 export const LEVEL_DEFAULTS = {
     pace: 1, activityCap: 0.05, partyShare: 0.6, numbersInProse: false, levelDomains: 'combat',
     combatMult: 1, gapPower: 1.2, gapMax: 10, encounterCap: 0.75, minionMult: 0.25, eliteMult: 2.5, bossMult: 5,
+    // the level-up limiter: ON = at most one level-up per reply and the per-fight / per-turn XP ceilings; OFF = no limit (a kill can give several levels)
+    limiter: true, turnCapPct: 0, // turnCapPct 0 = the per-fight ceiling + 10%
+    maxKills: 6, decayInFight: true, decay: [100, 100, 75, 50, 25, 0], decayWindow: 20, // kills counted per reply; repeat-kill payouts (%) and how many turns they are remembered
+    xpMode: 'curve', xpTable: null, // 'curve' = steepness + maximum; 'table' = your own percentages by level ratio (XP_ANCHORS)
+    defeatedPct: 100, escapedPct: 15, mainPct: 100, assistPct: 50, bystanderPct: 0, // payout by outcome and by how much you took part
+    activityUnitPct: 0.5, activitiesPerTurn: 2, // work: share of a level per activity, activities counted per reply
+    questMainPct: 0, questSidePct: 0, // quest completion pays this share of a level (0 = quests pay nothing)
+    skillPts: 1, skillCritPts: 2, skillTurnCap: 2, skillNeedMult: 4, skillDcBase: 3, // skill practice
+    growTrainingPct: 4, growBattlePct: 6, growPowerUpPct: 15, growCooldown: 15, growMaxPct: 200, // NPC growth
+    wounds: true, woundHeal: 8, // injury ladder (Hurt..Down) with roll penalties; out of a fight one step heals per this many replies
 };
 
 /** Named bundles of the combat XP knobs (the settings dialog applies one at a time). */
@@ -374,6 +468,7 @@ export const LEVEL_PRESETS = {
     balanced: { label: 'Balanced (more from work)', activityCap: 0.15, combatMult: 1, gapPower: 1.2, gapMax: 10, encounterCap: 0.75, minionMult: 0.25, eliteMult: 2.5, bossMult: 5 },
     bold: { label: 'Bold (big risks pay big)', activityCap: 0.05, combatMult: 1.5, gapPower: 1.6, gapMax: 20, encounterCap: 1, minionMult: 0.25, eliteMult: 4, bossMult: 8 },
     slow: { label: 'Slow burn', activityCap: 0.05, combatMult: 0.5, gapPower: 0.8, gapMax: 5, encounterCap: 0.5, minionMult: 0.1, eliteMult: 2, bossMult: 3 },
+    mass: { label: 'Mass battles (no limits)', limiter: false, maxKills: 500, decayInFight: false },
 };
 
 /**
@@ -387,6 +482,13 @@ export function levelCfg(s) {
     const raw = { ...g, ...(s?.settings?.levels || {}) };
     const num = (v, lo, hi, def) => { const n = Number(v); return Number.isFinite(n) ? clamp(n, lo, hi) : def; };
     const encounterCap = num(raw.encounterCap, 0.1, 1, LEVEL_DEFAULTS.encounterCap);
+    const gapPower = num(raw.gapPower, 0, 3, LEVEL_DEFAULTS.gapPower);
+    const gapMax = num(raw.gapMax, 1, 50, LEVEL_DEFAULTS.gapMax);
+    const pct = (v, lo, hi, def) => num(v, lo, hi, def) / 100;
+    const int = (v, lo, hi, def) => Math.round(num(v, lo, hi, def));
+    const decayRaw = Array.isArray(raw.decay) && raw.decay.length === 6 ? raw.decay : LEVEL_DEFAULTS.decay;
+    const tableOk = Array.isArray(raw.xpTable) && raw.xpTable.length === XP_ANCHORS.length && raw.xpTable.every((n) => Number.isFinite(Number(n)));
+    const limiter = raw.limiter !== false;
     return {
         pace: Number(raw.pace) > 0 ? num(raw.pace, 0.25, 8, LEVEL_DEFAULTS.pace) : LEVEL_DEFAULTS.pace,
         activityCap: num(raw.activityCap, 0, 0.2, LEVEL_DEFAULTS.activityCap),
@@ -394,10 +496,33 @@ export function levelCfg(s) {
         numbersInProse: raw.numbersInProse === true,
         levelDomains: raw.levelDomains === 'wide' ? 'wide' : 'combat', // 'wide': the level gap also shifts stealth and physical checks
         combatMult: num(raw.combatMult, 0.1, 10, LEVEL_DEFAULTS.combatMult),
-        gapPower: num(raw.gapPower, 0, 3, LEVEL_DEFAULTS.gapPower),
-        gapMax: num(raw.gapMax, 1, 50, LEVEL_DEFAULTS.gapMax),
+        gapPower,
+        gapMax,
         encounterCap,
-        turnCap: Math.min(1, encounterCap + 0.1), // a whole turn may pay a little more than one fight, never more than a level
+        turnCap: Number(raw.turnCapPct) > 0 ? pct(raw.turnCapPct, 10, 100000, 100) : Math.min(1, encounterCap + 0.1), // a whole turn may pay a little more than one fight
+        limiter,
+        maxKills: int(raw.maxKills, 1, 500, LEVEL_DEFAULTS.maxKills),
+        decayInFight: raw.decayInFight !== false,
+        decay: decayRaw.map((n, i) => pct(n, 0, 1000, LEVEL_DEFAULTS.decay[i])),
+        decayWindow: int(raw.decayWindow, 1, 200, LEVEL_DEFAULTS.decayWindow),
+        xpMode: raw.xpMode === 'table' ? 'table' : 'curve',
+        xpTable: tableOk ? raw.xpTable.map((n) => clamp(Number(n), 0, 100000) / 100) : xpTableDefault(gapPower, gapMax),
+        outcomeMult: { defeated: pct(raw.defeatedPct, 0, 10000, 100), escaped: pct(raw.escapedPct, 0, 10000, 15), ongoing: 0, lost: 0 },
+        partMult: { main: pct(raw.mainPct, 0, 10000, 100), assist: pct(raw.assistPct, 0, 10000, 50), bystander: pct(raw.bystanderPct, 0, 10000, 0) },
+        activityUnit: pct(raw.activityUnitPct, 0, 100, 0.5),
+        activitiesPerTurn: int(raw.activitiesPerTurn, 0, 50, LEVEL_DEFAULTS.activitiesPerTurn),
+        questMain: pct(raw.questMainPct, 0, 10000, 0),
+        questSide: pct(raw.questSidePct, 0, 10000, 0),
+        skillPts: int(raw.skillPts, 0, 20, LEVEL_DEFAULTS.skillPts),
+        skillCritPts: int(raw.skillCritPts, 0, 20, LEVEL_DEFAULTS.skillCritPts),
+        skillTurnCap: int(raw.skillTurnCap, 0, 100, LEVEL_DEFAULTS.skillTurnCap),
+        skillNeedMult: int(raw.skillNeedMult, 1, 100, LEVEL_DEFAULTS.skillNeedMult),
+        skillDcBase: int(raw.skillDcBase, 0, 15, LEVEL_DEFAULTS.skillDcBase),
+        grow: { training: pct(raw.growTrainingPct, 0, 1000, 4), battle: pct(raw.growBattlePct, 0, 1000, 6), power_up: pct(raw.growPowerUpPct, 0, 1000, 15) },
+        growCooldown: int(raw.growCooldown, 0, 500, LEVEL_DEFAULTS.growCooldown),
+        growMaxRatio: pct(raw.growMaxPct, 100, 10000, 200),
+        wounds: raw.wounds !== false,
+        woundHeal: int(raw.woundHeal, 1, 200, LEVEL_DEFAULTS.woundHeal),
         roleMult: { minion: num(raw.minionMult, 0, 1, LEVEL_DEFAULTS.minionMult), standard: 1, elite: num(raw.eliteMult, 1, 10, LEVEL_DEFAULTS.eliteMult), boss: num(raw.bossMult, 1, 25, LEVEL_DEFAULTS.bossMult) },
     };
 }
@@ -429,20 +554,39 @@ export const initialSkillRank = (mod) => (Number(mod) >= 2 ? 6 : 1);
 /** A skill's rank (skills made before the level system, or added by hand, get theirs from their modifier). */
 export const skillRankOf = (e) => clamp(parseInt(e?.rank, 10) || initialSkillRank(e?.mod), 1, SKILL_RANK_MAX);
 /** Practice points needed to go from `rank` to the next rank. */
-export const skillNeed = (rank) => 4 * rank;
+export const skillNeed = (rank, mult = 4) => mult * rank;
 /** The hardest task difficulty that is still too easy to teach a skill of this rank: it must be at least 3 + rank (moderate = 8 trains up to rank 5, hard = 13 up to rank 10). */
-export const skillMinDc = (rank) => 3 + rank;
+export const skillMinDc = (rank, base = 3) => base + rank;
 /** How many skills the story may hand out: 3, plus one per 10 levels (never more than the plugin's list limit of 40). */
 export const skillSlots = (level) => clamp(3 + Math.floor((Number(level) || 1) / 10), 3, 40);
-const SKILL_PRACTICE_PER_TURN = 2;
 
 export const rankOf = (level) => RANKS.find((r) => level <= r.hi) || RANKS[RANKS.length - 1];
 
 /** XP multiplier for a foe of level E fought by a player of level P: 0 for trivial foes, up to x3 for far stronger ones. */
-export function gapFactor(E, P, power = LEVEL_DEFAULTS.gapPower, max = LEVEL_DEFAULTS.gapMax) {
-    const r = (E + 5) / (P + 5);
+const ratioFactor = (r, power, max) => {
     if (r >= 1) return Math.min(r ** power, Math.max(1, max)); // stronger foe: the bigger the gap, the bigger the payout, up to the chosen maximum
     return r < 0.4 ? 0 : r ** 2.5;                             // weaker foe: always less, and nothing when trivial (no farming)
+};
+export function gapFactor(E, P, power = LEVEL_DEFAULTS.gapPower, max = LEVEL_DEFAULTS.gapMax) { return ratioFactor((E + 5) / (P + 5), power, max); }
+
+/** The level ratios (foe / you, as (E+5)/(P+5)) at which you can set your own XP percentage in 'table' mode. Between them the payout follows a straight line in the log of the ratio. */
+export const XP_ANCHORS = [0.25, 0.4, 0.5, 0.75, 1, 1.5, 2, 3, 5, 10, 20];
+/** The table (as factors, 1 = 100%) that reproduces the curve at the anchors: the starting point when you switch to your own table. */
+export const xpTableDefault = (power = LEVEL_DEFAULTS.gapPower, max = LEVEL_DEFAULTS.gapMax) => XP_ANCHORS.map((r) => Math.round(ratioFactor(r, power, max) * 100) / 100);
+/** Payout factor for a level ratio from a table of factors aligned with XP_ANCHORS (flat beyond the first and last anchor). */
+export function tableFactor(r, table) {
+    const A = XP_ANCHORS;
+    if (!(r > 0)) return table[0];
+    if (r <= A[0]) return table[0];
+    if (r >= A[A.length - 1]) return table[table.length - 1];
+    let i = 0;
+    while (r > A[i + 1]) i++;
+    const t = (Math.log(r) - Math.log(A[i])) / (Math.log(A[i + 1]) - Math.log(A[i]));
+    return table[i] + t * (table[i + 1] - table[i]);
+}
+/** What a foe of level E pays a fighter of level P, as a factor of one equal-level fight, with the chosen settings (curve or your own table). */
+export function xpFactor(E, P, cfg) {
+    return cfg.xpMode === 'table' ? tableFactor((E + 5) / (P + 5), cfg.xpTable) : gapFactor(E, P, cfg.gapPower, cfg.gapMax);
 }
 
 /** What one standard kill pays a fighter of level P for foes at several levels, with the given settings (the dialog's live preview). */
@@ -450,10 +594,11 @@ export function payoutCurve(P, cfg) {
     const need = needXp(P);
     return [0.5, 1, 1.5, 2, 3, 5, 10].map((k) => {
         const foeLevel = clamp(Math.round(P * k), LEVEL_MIN, LEVEL_MAX);
-        const gap = gapFactor(foeLevel, P, cfg.gapPower, cfg.gapMax);
+        const gap = xpFactor(foeLevel, P, cfg);
         const raw = baseXp(P) * gap * cfg.combatMult * cfg.pace;
-        const xp = Math.min(raw, cfg.encounterCap * need);
-        return { foeLevel, gap, xp: Math.round(xp), share: xp / need, capped: raw > cfg.encounterCap * need };
+        const cap = cfg.limiter ? cfg.encounterCap * need : Infinity;
+        const xp = Math.min(raw, cap);
+        return { foeLevel, gap, nominal: Math.round(raw), xp: Math.round(xp), share: xp / need, capped: raw > cap };
     });
 }
 
@@ -517,11 +662,15 @@ function foeNear(text, name, re) {
 function emptyLevels() {
     return {
         initialized: false, // the "set your starting level" prompt has been shown
-        player: { level: LEVEL_MIN, xp: 0, totalXp: 0, activityXp: 0, ups: [] },
+        player: { level: LEVEL_MIN, xp: 0, totalXp: 0, activityXp: 0, ups: [], wound: 0, woundTurn: 0 },
         foes: {},           // key -> { name, named, rank, level, engineLevel, manual, unseen, firstTurn, lastTurn, defeated, defeatTurn, escTurn, kills, live, liveTurn }
         party: {},          // key -> { name, level, engineLevel, rank, xp, totalXp, joinedTurn, lastTurn, ups }  (allies who fight beside the player)
         alumni: {},         // key -> { name, level, xp, totalXp }: former members, so a returning ally keeps their level
-        kills: {},          // kind key -> [turns] (recent kills, for diminishing returns)
+        kills: {},          // kind key -> [{ t: turn, f: fight id }] (recent kills, for diminishing returns; older saves hold plain turn numbers)
+        fight: null,        // the fight in progress: { id, startTurn, level (YOURS when it began), allies: { key: level }, lastTurn }
+        fightSeq: 0,
+        questPaid: {},      // quest objective key -> turn it paid (a quest pays once)
+        questActive: {},    // quest key ('main' or the objective) -> the turn it was first seen active (so a completion can be verified)
         log: [],            // last 30 XP / edit events
         applied: {},        // levelEdits ids already applied to this state
     };
@@ -590,6 +739,38 @@ export function syncCodex(s, codex) {
         const level = codexLevel(c);
         foes[nk(c.name)] = { name: str(c.name).slice(0, 60), named: true, rank: rankOf(level).id, level, engineLevel: null, manual: true, unseen: true, firstTurn: null, lastTurn: null, defeated: false, defeatTurn: null, escTurn: null, kills: 0, live: 0, liveTurn: null };
     }
+}
+
+/* ---------- disguises (the impostor): what others perceive, kept apart from the real level ---------- */
+/*
+ * A character (you, an ally, a foe) can appear weaker than they are: { level, label, hide }. The ENGINE always uses the real level
+ * (dice, XP, automatic wins). Only what the narrator and the extractor are told changes:
+ *  - hide false (default): the narrator knows the truth, marked SECRET, and is told what others perceive;
+ *  - hide true: the narrator is told only the apparent level (it cannot leak what it does not know; dice results still show the strength).
+ * The disguises live in a side store (key 'player' or a party / foe key) so they survive rollbacks and rebuilds, and are copied onto the records here.
+ */
+export function syncDisguise(s, store) {
+    fillLevels(s);
+    const L = s.levels;
+    const d = store || {};
+    const apply = (rec, key) => {
+        const x = isObj(d[key]) ? d[key] : null;
+        const n = x ? parseInt(x.level, 10) : NaN;
+        const lvl = Number.isFinite(n) && n >= LEVEL_MIN ? Math.min(n, LEVEL_MAX) : 0; // an invalid level is no disguise (it is never clamped UP to level 1)
+        const label = x ? str(x.label).slice(0, 60) : '';
+        if (x && lvl >= LEVEL_MIN && (lvl !== rec.level || label)) rec.disguise = { level: lvl, label, hide: x.hide === true };
+        else delete rec.disguise;
+    };
+    apply(L.player, 'player');
+    for (const [k, m] of Object.entries(L.party)) apply(m, k);
+    for (const [k, f] of Object.entries(L.foes)) apply(f, k);
+}
+/** Is anyone disguised? mode 'secret' = a disguise the narrator knows the truth about; 'hide' = one hidden from the narrator; omitted = either. */
+export function anyDisguise(s, mode) {
+    const L = s.levels;
+    if (!L) return false;
+    const recs = [L.player, ...Object.values(L.party || {}), ...Object.values(L.foes || {})];
+    return recs.some((r) => r.disguise && (mode === 'secret' ? !r.disguise.hide : mode === 'hide' ? r.disguise.hide : true));
 }
 
 function touchFoe(s, name, named, rank, turn, codex) {
@@ -676,6 +857,7 @@ export function applyLevelEdit(s, e, turn = s.turn) {
     const note = (text) => { L.log.push({ turn, xp: 0, src: 'manual', note: text }); if (L.log.length > 30) L.log.splice(0, L.log.length - 30); return text; };
     const target = e.target || 'player';
     L.applied[e.id] = 1;
+    if (e.op === 'wound') return note(applyWoundEdit(s, e, turn));
     const level = clamp(parseInt(e.level, 10) || LEVEL_MIN, LEVEL_MIN, LEVEL_MAX);
     const pct = clamp(Number(e.xpPct) || 0, 0, 99);
     if (target === 'player') {
@@ -686,6 +868,7 @@ export function applyLevelEdit(s, e, turn = s.turn) {
         p.activityXp = 0;
         p.totalXp = cumXp(level) + p.xp;
         if (from !== level) { p.ups.push({ turn, from, to: level, manual: true }); if (p.ups.length > 20) p.ups.splice(0, p.ups.length - 20); }
+        L.fight = null; // a level you set by hand ends the fight record: the next kill is judged at the level you just chose
         return note(`level set by you: ${from} → ${level}`);
     }
     const key = nk(e.name || target);
@@ -781,6 +964,121 @@ function combatant(s, name, rank) {
 }
 
 /** Foes currently fighting (reported "ongoing" in the last few turns and not defeated since). */
+/* ---------- wounds: a short injury ladder the engine owns (the narrator never invents or heals one) ---------- */
+
+export const WOUND_NAMES = ['Healthy', 'Hurt', 'Wounded', 'Critical', 'Down'];
+export const WOUND_MAX = 4;
+const WOUND_PENALTY = [0, 0, -1, -2, -2]; // roll penalty by step; it shares the -2 ceiling of every other debuff
+const WOUND_DOMAINS = ['combat', 'physical'];
+export const woundOf = (rec) => clamp(parseInt(rec?.wound, 10) || 0, 0, WOUND_MAX);
+export const woundMod = (rec) => WOUND_PENALTY[woundOf(rec)];
+export const woundsOn = (s) => s?.settings?.modules?.levels === true && levelCfg(s).wounds;
+
+/** The body a name belongs to: you, an ally, or a NAMED foe (a pack of unnamed foes has no single body to wound). */
+export function bodyOf(s, name, isYou) {
+    const L = s.levels;
+    if (!L) return null;
+    if (isYou(name)) return { kind: 'player', key: 'player', rec: L.player, name: 'you' };
+    const pk = partyKey(s, name);
+    if (pk) return { kind: 'ally', key: pk, rec: L.party[pk], name: L.party[pk].name };
+    const fk = foeKey(name, true);
+    const f = L.foes[fk];
+    return f && f.named ? { kind: 'foe', key: fk, rec: f, name: f.name } : null;
+}
+
+/** One step (or more) along the ladder. Returns { from, to }, or null when nothing changed. */
+export function moveWound(rec, delta, turn) {
+    const from = woundOf(rec);
+    const to = clamp(from + delta, 0, WOUND_MAX);
+    if (to === from) return null;
+    rec.wound = to;
+    rec.woundTurn = turn;
+    return { from, to };
+}
+
+/** Roll penalty of an injured ally or named foe (an NPC check gets no other modifier). */
+const npcWoundMod = (s, who, dom) => {
+    if (!WOUND_DOMAINS.includes(dom) || !woundsOn(s)) return 0;
+    const b = bodyOf(s, who, () => false);
+    return b ? woundMod(b.rec) : 0;
+};
+
+/** Everybody who is hurt right now: you, allies, named foes. */
+export function woundList(s) {
+    const L = s.levels;
+    if (!L) return [];
+    const out = [];
+    if (woundOf(L.player)) out.push({ name: 'you', kind: 'player', step: woundOf(L.player) });
+    for (const m of Object.values(L.party || {})) if (woundOf(m)) out.push({ name: m.name, kind: 'ally', step: woundOf(m) });
+    for (const f of Object.values(L.foes || {})) if (f.named && woundOf(f)) out.push({ name: f.name, kind: 'foe', step: woundOf(f) });
+    return out;
+}
+
+const soleNamedFoe = (s) => {
+    const live = engagedFoes(s);
+    return live.length === 1 && live[0].named ? { kind: 'foe', key: foeKey(live[0].name, true), rec: live[0], name: live[0].name } : null;
+};
+
+/**
+ * A verified combat check hurts somebody. Winning hurts the target (a critical hurts twice as much); a friendly side that loses a check it
+ * started pays for it (a near miss costs nothing); an enemy that fails simply misses. Only bodies with one name can be hurt.
+ */
+export function applyWoundHit(s, c, entry, isUser, turn, events) {
+    const win = isWin(c.tier);
+    const big = /critical/i.test(c.tier);
+    const friendly = c.kind === 'player' || !!partyKey(s, c.who);
+    const actor = bodyOf(s, c.kind === 'player' ? 'you' : c.who, c.kind === 'player' ? () => true : isUser);
+    const target = c.target ? bodyOf(s, c.target, isUser) : null;
+    let hurt = null;
+    if (friendly) {
+        if (win) hurt = target?.kind === 'foe' ? target : (!c.target ? soleNamedFoe(s) : null);
+        else if (c.tier !== 'Near Miss') hurt = actor;
+    } else if (win) {
+        hurt = target && target.kind !== 'foe' ? target : (!c.target ? bodyOf(s, 'you', () => true) : null);
+    }
+    const mv = hurt && moveWound(hurt.rec, big ? 2 : 1, turn);
+    if (!mv) return;
+    if (entry) entry.hit = { who: hurt.name, kind: hurt.kind, from: mv.from, to: mv.to };
+    events.push(`wound: ${hurt.name} ${WOUND_NAMES[mv.from]} → ${WOUND_NAMES[mv.to]}`);
+}
+
+/** Treatment shown in the story heals one step at once (the extractor reports it); quiet turns heal one step per `woundHeal` replies. */
+export function healWounds(s, markers, { turn, narr, isUser, events, rej, inFight }) {
+    const L = s.levels;
+    const cared = new Set();
+    for (const m of markers) {
+        if (m.key !== 'CARE') continue;
+        const [name, how] = m.args;
+        const body = bodyOf(s, name, isUser);
+        if (!body) { rej('CARE_UNKNOWN', `${name}: not you, an ally or a named foe`); continue; }
+        if (body.kind !== 'player' && !mentioned(narr, body.name)) { rej('CARE_NOT_IN_TEXT', `${body.name} is not in the reply`); continue; }
+        if (String(how || '').trim().length < 3) { rej('CARE_NO_CAUSE', body.name); continue; }
+        if (!woundOf(body.rec)) { rej('CARE_NOT_WOUNDED', `${body.name} is not wounded`); continue; }
+        if (cared.has(body.key)) continue; // one step per character and reply
+        cared.add(body.key);
+        const mv = moveWound(body.rec, -1, turn);
+        if (mv) events.push(`wound: ${body.name} ${WOUND_NAMES[mv.from]} → ${WOUND_NAMES[mv.to]} (${String(how).trim()})`);
+    }
+    if (inFight) return;
+    const every = levelCfg(s).woundHeal;
+    const bodies = [{ rec: L.player, name: 'you' }, ...Object.values(L.party).map((r) => ({ rec: r, name: r.name })), ...Object.values(L.foes).filter((f) => f.named).map((f) => ({ rec: f, name: f.name }))];
+    for (const b of bodies) {
+        if (!woundOf(b.rec) || b.rec.woundTurn === turn || turn - (b.rec.woundTurn ?? 0) < every) continue;
+        const mv = moveWound(b.rec, -1, turn);
+        if (mv) events.push(`wound: ${b.name} ${WOUND_NAMES[mv.from]} → ${WOUND_NAMES[mv.to]} (rest)`);
+    }
+}
+
+/** A wound the user set by hand (the levelEdits store replays it after swipes, deletes and rebuilds). */
+function applyWoundEdit(s, e, turn) {
+    const L = s.levels;
+    const rec = e.target === 'player' ? L.player : e.target === 'ally' ? L.party[e.key] : L.foes[e.key];
+    if (!rec) return `${e.name || e.key} is gone: wound edit skipped`;
+    rec.wound = clamp(parseInt(e.step, 10) || 0, 0, WOUND_MAX);
+    rec.woundTurn = turn;
+    return `${e.name || 'you'}: ${WOUND_NAMES[rec.wound]} (set by you)`;
+}
+
 export function engagedFoes(s) {
     const t = s.turn;
     return Object.values(s.levels?.foes || {}).filter((f) => !f.unseen && f.live > 0 && t - (f.liveTurn ?? -99) <= 3);
@@ -873,13 +1171,30 @@ export function matchupTable(s, { you = null, foeLevel, foeCount = 1, dc = DIFFI
         const mine = resolveRoll(sim, { roll: 10, dc, domain: 'combat', target: foeName, player: !!m.player, who: m.name });
         const theirs = resolveRoll(sim, { roll: 10, dc, domain: 'combat', target: m.player ? '' : m.name, player: false, who: foeName });
         const cnt = L.foes.test_foe.live;
-        const units = KILL_DECAY.slice(0, 6).reduce((a, d, i) => a + (i < cnt ? d : 0), 0);
-        const per = baseXp(m.level) * gapFactor(level, m.level, cfg.gapPower, cfg.gapMax) * (m.player ? 1 : cfg.partyShare) * cfg.pace * cfg.combatMult;
-        const capX = cfg.encounterCap * needXp(m.level);
+        const units = killUnits(cnt, cfg);
+        const per = baseXp(m.level) * xpFactor(level, m.level, cfg) * (m.player ? cfg.partMult.main : cfg.partyShare) * cfg.pace * cfg.combatMult;
+        const capX = cfg.limiter ? cfg.encounterCap * needXp(m.level) : Infinity;
         const xp = { one: Math.round(Math.min(per, capX)), all: Math.round(Math.min(per * units, capX)), share: Math.min(per * units, capX) / needXp(m.level) };
         return { name: m.name, level: m.level, xp, mine: { auto: mine.lvl?.auto || null, need: mine.need, chance: chance(mine), lvl: mine.lvl }, foe: { auto: theirs.lvl?.auto || null, need: theirs.need, chance: chance(theirs) } };
     });
     return { foeLevel: level, foeCount: L.foes.test_foe.live, rows, odds: sideOdds(sim) };
+}
+
+/** Kills of one kind that count in a fight of `n` (in units of "one full kill"), with the kills-counted limit and the repeat-kill table. */
+export function killUnits(n, cfg, earlier = 0) {
+    let units = 0;
+    for (let i = 0; i < Math.min(n, cfg.maxKills); i++) units += cfg.decay[Math.min((cfg.decayInFight ? i : 0) + earlier, cfg.decay.length - 1)];
+    return units;
+}
+
+/** Plain-language warnings about a table of XP percentages aligned with XP_ANCHORS (the dialog shows them; the engine still obeys the table). */
+export function tableWarnings(pcts) {
+    const out = [];
+    const eqI = XP_ANCHORS.indexOf(1);
+    if (pcts.some((v, i) => XP_ANCHORS[i] < 1 && v > pcts[eqI])) out.push('Weaker foes pay more than a foe of your level: farming weak foes becomes the best XP.');
+    if (pcts[0] > 0) out.push('Trivial foes (about a quarter of your level) pay XP.');
+    for (let i = eqI + 1; i < pcts.length; i++) if (pcts[i] < pcts[i - 1]) { out.push('Somewhere above your level, a stronger foe pays less than a weaker one.'); break; }
+    return out;
 }
 
 /** Rough strength of your whole side against the foes now fighting (for the narrator's framing). Null with no live foes. */
@@ -904,6 +1219,7 @@ export function sideOdds(s) {
  */
 export function trainSkills(s, turn) {
     const events = [];
+    const cfg = levelCfg(s);
     const skills = (s.inventory?.skills || []).filter((sk) => sk && sk.mod > 0 && normDomain(sk.domain) !== 'any');
     if (!skills.length) return events;
     const rolls = (s.dndLog || []).filter((e) => e.turn === turn && e.rollSource === 'user' && e.used !== false && !e.lvl?.auto);
@@ -912,15 +1228,15 @@ export function trainSkills(s, turn) {
         const rank = skillRankOf(sk);
         let pts = 0;
         for (const e of rolls) {
-            if (normDomain(e.domain) !== dom || !(e.dc >= skillMinDc(rank))) continue;
-            pts += e.tier === 'Critical Success' ? 2 : e.tier === 'Success' ? 1 : 0;
+            if (normDomain(e.domain) !== dom || !(e.dc >= skillMinDc(rank, cfg.skillDcBase))) continue;
+            pts += e.tier === 'Critical Success' ? cfg.skillCritPts : e.tier === 'Success' ? cfg.skillPts : 0;
         }
-        pts = Math.min(pts, SKILL_PRACTICE_PER_TURN);
+        pts = Math.min(pts, cfg.skillTurnCap);
         if (pts <= 0 && sk.rank !== undefined && sk.practice !== undefined) continue; // nothing to record
         sk.rank = rank;
         sk.practice = (Number(sk.practice) || 0) + pts;
-        if (rank < SKILL_RANK_MAX && sk.practice >= skillNeed(rank)) {
-            sk.practice -= skillNeed(rank);
+        if (rank < SKILL_RANK_MAX && sk.practice >= skillNeed(rank, cfg.skillNeedMult)) {
+            sk.practice -= skillNeed(rank, cfg.skillNeedMult);
             sk.rank = rank + 1;
             sk.mod = Math.max(sk.mod, skillMod(sk.rank)); // a rank never lowers the modifier
             events.push(`skill rank up: ${sk.name} ${rank} → ${sk.rank} (${skillRankName(sk.rank)})`);
@@ -957,6 +1273,7 @@ export function applyLevels(s, markers, c) {
     const log = (xp, src, note) => { L.log.push({ turn, xp, src, note: String(note || '').slice(0, 120) }); trim(L.log, 30); };
 
     syncCodex(s, codex);
+    syncDisguise(s, c.levelDisguise);
 
     // 1. user edits made before this turn that are still pending (replayed from the side store; each applies once)
     applyPendingEdits(s, c.levelEdits, turn - 1, events);
@@ -995,7 +1312,16 @@ export function applyLevels(s, markers, c) {
             if (mem) { events.push(`party: ${mem.name} left`); log(0, 'party', `${mem.name} left`); }
         }
     }
-    const allies = Object.values(L.party).filter((m) => !m.away && mentioned(narr, m.name)); // allies in the fight who appear in this reply
+    const allies = Object.entries(L.party).filter(([, m]) => !m.away && mentioned(narr, m.name)).map(([k, m]) => ({ k, m })); // allies in the fight who appear in this reply
+
+    // 3b. fight tracking: kills are judged at the level you (and each ally) had when the fight BEGAN, even across several replies
+    const liveNow = () => Object.values(L.foes).filter((f) => !f.unseen && f.live > 0 && turn - (f.liveTurn ?? -99) <= 3);
+    if (L.fight && turn - L.fight.lastTurn > 3 && !liveNow().length) L.fight = null; // a stale fight is over
+    const joinFight = () => {
+        if (!L.fight) L.fight = { id: (L.fightSeq = (L.fightSeq || 0) + 1), startTurn: turn, level: P, allies: {}, lastTurn: turn };
+        L.fight.lastTurn = turn;
+        return L.fight;
+    };
 
     // 4. encounters
     for (const m of markers) {
@@ -1010,45 +1336,56 @@ export function applyLevels(s, markers, c) {
         const part = normPlayerRole(rawPart);
         let role = normRole(rawRole);
         if (!named && (role === 'elite' || role === 'boss')) role = 'standard'; // only named individuals can be elites or bosses
-        const count = named ? 1 : clamp(parseInt(rawCount, 10) || 1, 1, MAX_KILLS_PER_TURN);
+        const count = named ? 1 : clamp(parseInt(rawCount, 10) || 1, 1, 1000);
         const [key, f] = touchFoe(s, name, named, normRank(rawRank), turn, codex);
-        if (outcome === 'ongoing' || outcome === 'lost') { f.live = count; f.liveTurn = turn; continue; } // a fight in progress: registered, nothing to pay
+        const fight = joinFight();
+        if (outcome === 'ongoing' || outcome === 'lost') { // a fight in progress: registered, nothing to pay
+            f.live = count; f.liveTurn = turn;
+            if (outcome === 'lost' && woundsOn(s) && woundOf(p) < 3) { const mv = moveWound(p, 3 - woundOf(p), turn); if (mv) events.push(`wound: you ${WOUND_NAMES[mv.from]} → ${WOUND_NAMES[mv.to]} (beaten)`); }
+            continue;
+        }
 
-        let units = 0; // decayed number of paid kills
+        let units = 0; // number of paid kills, after the repeat-kill payouts
         if (outcome === 'defeated') {
             if (!mentioned(narr, name)) { rej('FOE_NOT_IN_REPLY', `"${name}" is not in the new reply`); continue; }
             if (!foeNear(narr, name, KILL_RE)) { rej('KILL_NOT_SHOWN', `"${name}": the reply does not show it going down`); continue; }
             if (lostCombat.length) { rej('DICE_VETO', `${f.name}: your combat check was a ${lostCombat[0]}`); continue; }
             if (named && f.defeated) { rej('FOE_ALREADY_DEFEATED', f.name); continue; }
+            const recs = (L.kills[key] || []).map((e) => (typeof e === 'number' ? { t: e, f: null } : e)).filter((e) => turn - e.t < cfg.decayWindow);
             for (let i = 0; i < count; i++) {
-                if (kills >= MAX_KILLS_PER_TURN) { rej('KILL_CAP', `${f.name}: max ${MAX_KILLS_PER_TURN} kills count per turn`); break; }
-                const recent = (L.kills[key] || []).filter((t) => turn - t < KILL_WINDOW);
-                const decay = named ? 1 : KILL_DECAY[Math.min(recent.length, KILL_DECAY.length - 1)];
-                recent.push(turn);
-                L.kills[key] = recent;
+                if (kills >= cfg.maxKills) { rej('KILL_CAP', `${f.name}: only ${cfg.maxKills} kills count per reply (${count - i} more were reported)`); break; }
+                const earlier = recs.filter((e) => cfg.decayInFight || e.f !== fight.id).length; // kills of this kind that already paid less
+                const decay = named ? 1 : cfg.decay[Math.min(earlier, cfg.decay.length - 1)];
+                recs.push({ t: turn, f: fight.id });
                 kills++;
                 f.kills = (f.kills || 0) + 1;
                 units += decay;
             }
-            if (named) { f.defeated = true; f.defeatTurn = turn; f.live = 0; } else f.live = Math.max(0, (f.live || 0) - count);
+            L.kills[key] = recs.slice(-300);
+            if (named) { f.defeated = true; f.defeatTurn = turn; f.live = 0; if (woundsOn(s)) moveWound(f, WOUND_MAX, turn); } else f.live = Math.max(0, (f.live || 0) - count);
         } else { // escaped
             if (f.defeated) continue;
-            if (f.escTurn != null && turn - f.escTurn < KILL_WINDOW) { rej('ESCAPE_REPEAT', `${f.name}: already paid for escaping recently`); continue; }
+            if (f.escTurn != null && turn - f.escTurn < cfg.decayWindow) { rej('ESCAPE_REPEAT', `${f.name}: already paid for escaping recently`); continue; }
             f.escTurn = turn;
             f.live = 0;
             units = 1;
         }
         f.liveTurn = turn;
 
-        const mult = cfg.roleMult[role] * OUTCOME_MULT[outcome] * cfg.pace * cfg.combatMult;
+        const mult = cfg.roleMult[role] * cfg.outcomeMult[outcome] * cfg.pace * cfg.combatMult;
         const label = `${f.name}${count > 1 ? ` ×${count}` : ''}`;
         const recipients = [];
-        if (canXp && PART_MULT[part] > 0) recipients.push({ ent: p, lvl: P, share: PART_MULT[part], who: '' });
-        for (const a of allies) if (a.level < LEVEL_MAX && cfg.partyShare > 0) recipients.push({ ent: a, lvl: a.level, share: cfg.partyShare, who: a.name });
+        if (canXp && cfg.partMult[part] > 0) recipients.push({ ent: p, lvl: fight.level, share: cfg.partMult[part], who: '' });
+        for (const a of allies) {
+            if (a.m.level >= LEVEL_MAX || !(cfg.partyShare > 0)) continue;
+            if (fight.allies[a.k] === undefined) fight.allies[a.k] = a.m.level; // an ally is judged at the level they had when they joined the fight
+            recipients.push({ ent: a.m, lvl: fight.allies[a.k], share: cfg.partyShare, who: a.m.name });
+        }
         for (const r of recipients) {
-            const gap = gapFactor(f.level, r.lvl, cfg.gapPower, cfg.gapMax);
+            const gap = xpFactor(f.level, r.lvl, cfg);
             const raw = units * baseXp(r.lvl) * gap * r.share * mult;
-            const x = raw > 0 ? Math.max(1, Math.round(Math.min(raw, cfg.encounterCap * needXp(r.lvl)))) : 0;
+            const cap = cfg.limiter ? cfg.encounterCap * needXp(r.ent.level) : Infinity; // the per-fight ceiling (lifted when the limiter is off)
+            const x = raw > 0 ? Math.max(1, Math.round(Math.min(raw, cap))) : 0;
             if (x > 0) {
                 add(r.ent, x);
                 events.push(`${r.who ? `${r.who} ` : ''}xp +${x}: ${outcome === 'escaped' ? 'escaped ' : ''}${label} (Lv ${f.level} ${f.rank}${role !== 'standard' ? `, ${role}` : ''}, gap ×${gap.toFixed(2)})`);
@@ -1072,10 +1409,10 @@ export function applyLevels(s, markers, c) {
             const ak = `${kind}:${norm(what)}`;
             if (seenAct.has(ak)) continue;
             seenAct.add(ak);
-            if (acts >= MAX_ACTIVITIES_PER_TURN) { rej('ACTIVITY_CAP', `${what}: max ${MAX_ACTIVITIES_PER_TURN} activities count per turn`); continue; }
+            if (acts >= cfg.activitiesPerTurn) { rej('ACTIVITY_CAP', `${what}: max ${cfg.activitiesPerTurn} activities count per reply`); continue; }
             acts++;
             const room = Math.floor(cfg.activityCap * need - p.activityXp);
-            const x = Math.min(room, Math.max(1, Math.round(need * ACTIVITY_UNIT * cfg.pace)), Math.floor(cfg.turnCap * need - (acc.get(p) || 0)));
+            const x = Math.min(room, Math.max(1, Math.round(need * cfg.activityUnit * cfg.pace)), Math.floor((cfg.limiter ? cfg.turnCap : Infinity) * need - (acc.get(p) || 0)));
             if (x < 1) { notes.push(`Work XP cap reached for this level (${kind}: ${what})`); continue; }
             p.activityXp += x;
             add(p, x);
@@ -1084,23 +1421,54 @@ export function applyLevels(s, markers, c) {
         }
     }
 
+    // 5c. quests: remember which quest was active in an EARLIER turn, so a completion can be verified. A completion pays a share of a level
+    //     (default 0%: quests pay nothing), once per quest, and only if the quest was seen active before this reply (a quest that appears and finishes
+    //     in one reply is not a verified completion).
+    for (const m of markers) {
+        if (m.key !== 'QUEST') continue;
+        const obj = str(m.args[2]);
+        if (!obj) continue;
+        const main = /main/i.test(str(m.args[0]));
+        const qk = main ? 'main' : nk(obj);
+        const status = /complet|done|resolved/i.test(str(m.args[1])) ? 'completed' : /fail/i.test(str(m.args[1])) ? 'failed' : 'active';
+        if (status === 'active') { if (L.questActive[qk] === undefined) L.questActive[qk] = turn; continue; }
+        const since = L.questActive[qk];
+        delete L.questActive[qk];
+        if (status !== 'completed' || !canXp || since === undefined || since >= turn) continue;
+        const share = main ? cfg.questMain : cfg.questSide;
+        const pk = nk(obj);
+        if (!(share > 0) || L.questPaid[pk] !== undefined) continue;
+        L.questPaid[pk] = turn;
+        const room = Math.floor((cfg.limiter ? cfg.turnCap : Infinity) * need - (acc.get(p) || 0));
+        const x = Math.min(Math.max(1, Math.round(need * share * cfg.pace)), room);
+        if (x < 1) continue;
+        add(p, x);
+        events.push(`xp +${x}: quest completed — ${obj}`);
+        log(x, 'quest', obj);
+    }
+    for (const store of [L.questPaid, L.questActive]) {
+        const ks = Object.keys(store);
+        if (ks.length > 100) for (const k of ks.slice(0, ks.length - 100)) delete store[k];
+    }
+
     // 5a. growth of named foes: only what the story shows (training, a hard fight, a power-up), only upward, with a quiet time and a lifetime ceiling
     for (const m of markers) {
         if (m.key !== 'GROWTH') continue;
         const name = str(m.args[0]);
         const reason = norm(m.args[1]).replace(/\s+/g, '_');
         if (!name || c.isUser(name)) continue;
-        const step = GROWTH_STEP[reason];
-        if (!step) { rej('GROWTH_REASON', `${name}: "${m.args[1]}" is not a growth reason`); continue; }
+        const step = cfg.grow[reason];
+        if (step === undefined) { rej('GROWTH_REASON', `${name}: "${m.args[1]}" is not a growth reason`); continue; }
+        if (!(step > 0)) { rej('GROWTH_OFF', `${name}: growth by ${reason.replace('_', ' ')} is switched off`); continue; }
         if (partyKey(s, name)) { rej('GROWTH_PARTY', `${name} is in your party: allies grow through XP`); continue; }
         const f = findFoe(s, name);
         if (!f || !f.named || f.unseen) { rej('GROWTH_UNKNOWN', `${name}: only named foes you have met can grow`); continue; }
         if (!mentioned(narr, f.name)) { rej('GROWTH_NOT_IN_REPLY', `"${f.name}" is not in the new reply`); continue; }
         if (f.manual) { rej('GROWTH_FIXED_LEVEL', `${f.name} has a level fixed by you`); continue; }
         if (f.defeated) { rej('GROWTH_DEFEATED', `${f.name} was defeated`); continue; }
-        if (f.growTurn != null && turn - f.growTurn < GROWTH_COOLDOWN) { rej('GROWTH_COOLDOWN', `${f.name} grew recently`); continue; }
+        if (f.growTurn != null && turn - f.growTurn < cfg.growCooldown) { rej('GROWTH_COOLDOWN', `${f.name} grew recently`); continue; }
         const base = f.baseLevel ?? f.engineLevel ?? f.level;
-        const next = Math.min(LEVEL_MAX, Math.floor(base * GROWTH_MAX_RATIO), f.level + Math.max(1, Math.round(f.level * step)));
+        const next = Math.min(LEVEL_MAX, Math.floor(base * cfg.growMaxRatio), f.level + Math.max(1, Math.round(f.level * step)));
         if (next <= f.level) { rej('GROWTH_LIMIT', `${f.name} cannot grow further`); continue; }
         const from = f.level;
         f.baseLevel = base;
@@ -1118,21 +1486,39 @@ export function applyLevels(s, markers, c) {
     for (const text of trainSkills(s, turn)) { events.push(text); log(0, 'skill', text.replace('skill rank up: ', '')); }
     if (skillsRegressed(skillsBefore, s.inventory.skills)) { s.inventory.skills = skillsBefore; rej('SKILL_REGRESSION', 'skill ranks reverted'); }
 
-    // 6. settle: apply XP to everyone who earned any; at most ONE level-up per turn each, leftover capped below one full level
+    // the fight is over once nobody is fighting any more (the next one starts at whatever level you have then)
+    if (L.fight && !liveNow().length) L.fight = null;
+
+    // 6. settle: apply XP to everyone who earned any.
+    //    Limiter ON: at most ONE level-up per reply, the reply pays at most the turn ceiling, and leftover XP is capped below one full level.
+    //    Limiter OFF: no ceiling, and every level the XP pays for is gained (the remainder carries over).
     const settle = (ent, isPlayer) => {
         const lvl0 = ent.level;
         const needE = needXp(lvl0);
-        const g = lvl0 >= LEVEL_MAX ? 0 : Math.floor(Math.min(acc.get(ent) || 0, cfg.turnCap * needE));
+        const got = acc.get(ent) || 0;
+        const g = lvl0 >= LEVEL_MAX ? 0 : Math.floor(cfg.limiter ? Math.min(got, cfg.turnCap * needE) : got);
         if (g > 0) { ent.xp += g; ent.totalXp += g; }
-        if (lvl0 < LEVEL_MAX && ent.xp >= needE) {
-            ent.xp -= needE;
-            ent.level += 1;
+        let ups = 0;
+        if (lvl0 < LEVEL_MAX) {
+            if (cfg.limiter) {
+                if (ent.xp >= needE) {
+                    ent.xp -= needE;
+                    ent.level += 1;
+                    ups = 1;
+                    ent.xp = ent.level >= LEVEL_MAX ? 0 : Math.min(ent.xp, needXp(ent.level) - 1);
+                }
+            } else {
+                while (ent.level < LEVEL_MAX && ent.xp >= needXp(ent.level)) { ent.xp -= needXp(ent.level); ent.level += 1; ups++; }
+                if (ent.level >= LEVEL_MAX) ent.xp = 0;
+            }
+        }
+        if (ups) {
             if (isPlayer) ent.activityXp = 0; else ent.rank = rankOf(ent.level).id;
-            ent.xp = ent.level >= LEVEL_MAX ? 0 : Math.min(ent.xp, needXp(ent.level) - 1);
             ent.ups.push({ turn, from: lvl0, to: ent.level });
             trim(ent.ups, 20);
-            events.push(`${isPlayer ? '' : `${ent.name} `}level up: ${lvl0} → ${ent.level}`);
-            log(0, 'levelup', `${isPlayer ? '' : `${ent.name} `}level ${lvl0} → ${ent.level}`);
+            const who = isPlayer ? '' : `${ent.name} `;
+            events.push(`${who}level up${ups > 1 ? ` ×${ups}` : ''}: ${lvl0} → ${ent.level}`);
+            log(0, 'levelup', `${who}level ${lvl0} → ${ent.level}${ups > 1 ? ` (+${ups})` : ''}`);
         }
         return g;
     };
@@ -1149,6 +1535,9 @@ export function applyLevels(s, markers, c) {
         pruneFoes(L);
         result = { gained, levelUp: p.level > P };
     }
+    // 7b. wounds ease: treatment shown in the story at once, rest slowly (never while a fight is going on)
+    if (woundsOn(s)) healWounds(s, markers, { turn, narr, isUser: c.isUser, events, rej, inFight: !!L.fight });
+
     // 8. edits the user made after this turn apply at its end (they replay exactly where they were made, also after a swipe or Rebuild)
     applyPendingEdits(s, c.levelEdits, turn, events);
     return result;
@@ -1161,25 +1550,40 @@ function levelsLedger(s, forExtractor) {
     if (!L) return '';
     const P = L.player.level;
     const party = Object.values(L.party || {});
+    const apparent = (r) => (r.disguise ? r.disguise.level : r.level); // what the story shows (used for ranks given to the extractor)
     const foes = Object.values(L.foes)
         .filter((f) => (forExtractor ? !f.unseen : true)) // the extractor only needs foes that were actually met
         .sort((a, b) => Number(!!b.manual) - Number(!!a.manual) || (b.lastTurn ?? 0) - (a.lastTurn ?? 0))
         .slice(0, 12);
     if (forExtractor) {
         const out = [];
-        if (foes.length) out.push(`Known foes: ${foes.map((f) => `${f.name} (${f.rank})`).join('; ')}`);
-        if (party.length) out.push(`Party: ${party.map((m) => `${m.name} (${m.rank})`).join('; ')}`);
+        if (foes.length) out.push(`Known foes: ${foes.map((f) => `${f.name} (${rankOf(apparent(f)).id})`).join('; ')}`);
+        if (party.length) out.push(`Party: ${party.map((m) => `${m.name} (${rankOf(apparent(m)).id})`).join('; ')}`);
+        const hurt = woundsOn(s) ? woundList(s) : [];
+        if (hurt.length) out.push(`Wounded: ${hurt.map((w) => `${w.name} (${WOUND_NAMES[w.step]})`).join('; ')}`);
         return out.join('\n');
     }
+    // the narrator: a SECRET disguise shows the truth plus what others perceive; a HIDDEN one shows only what others perceive
+    const hideP = L.player.disguise?.hide === true;
+    const Pseen = hideP ? L.player.disguise.level : P;
+    const view = (r) => (r.disguise?.hide ? { level: r.disguise.level, label: r.disguise.label } : { level: r.level, label: '' });
+    const secret = (r, who) => (r.disguise && !r.disguise.hide ? ` [SECRET: ${who} perceived as Lv ${r.disguise.level}${r.disguise.label ? `, ${r.disguise.label}` : ''}; never state or hint the true level]` : '');
     const live = new Set(engagedFoes(s));
-    const rows = foes.map((f) => `${f.name} — Lv ${f.level} ${f.rank}, ${powerWord(P, f.level)}${live.has(f) ? `, fighting now ×${f.live}` : ''}${f.defeated ? ', defeated' : ''}`);
-    const out = [`Levels: you Lv ${P} (${rankOf(P).id})${rows.length ? ' | ' + rows.join(' | ') : ''}`];
+    const rows = foes.map((f) => {
+        const v = view(f);
+        return `${f.name} — Lv ${v.level} ${rankOf(v.level).id}${v.label ? `, ${v.label}` : ''}, ${powerWord(Pseen, v.level)}${live.has(f) ? `, fighting now ×${f.live}` : ''}${f.defeated ? ', defeated' : ''}${secret(f, 'is')}`;
+    });
+    const mine = hideP ? `you Lv ${Pseen} (${rankOf(Pseen).id})${L.player.disguise.label ? `, ${L.player.disguise.label}` : ''}` : `you Lv ${P} (${rankOf(P).id})${secret(L.player, 'you are')}`;
+    const out = [`Levels: ${mine}${rows.length ? ' | ' + rows.join(' | ') : ''}`];
     const here = party.filter((m) => !m.away);
     const away = party.filter((m) => m.away);
-    if (here.length) out.push(`Party (they fight beside you): ${here.map((m) => `${m.name} — Lv ${m.level} ${m.rank}`).join(' | ')}`);
-    if (away.length) out.push(`Away from the fight (not present, do not show them fighting): ${away.map((m) => `${m.name} — Lv ${m.level}`).join(' | ')}`);
+    const pv = (m) => { const v = view(m); return `${m.name} — Lv ${v.level} ${rankOf(v.level).id}${v.label ? `, ${v.label}` : ''}${secret(m, 'is')}`; };
+    if (here.length) out.push(`Party (they fight beside you): ${here.map(pv).join(' | ')}`);
+    if (away.length) out.push(`Away from the fight (not present, do not show them fighting): ${away.map((m) => `${m.name} — Lv ${view(m).level}`).join(' | ')}`);
     const odds = sideOdds(s);
-    if (odds) out.push(`Battle now: your side vs ${odds.foes} foe${odds.foes > 1 ? 's' : ''} — ${odds.word}`);
+    if (odds && !anyDisguise(s, 'hide')) out.push(`Battle now: your side vs ${odds.foes} foe${odds.foes > 1 ? 's' : ''} — ${odds.word}`);
+    const hurt = woundsOn(s) ? woundList(s) : [];
+    if (hurt.length) out.push(`Wounds: ${hurt.map((w) => `${w.name}${w.kind === 'foe' ? ' (foe)' : ''} — ${WOUND_NAMES[w.step]}`).join(' | ')}`);
     return out.join('\n');
 }
 
@@ -1313,17 +1717,21 @@ const DOMAIN_LIST = DOMAINS.join('|');
  * For every module: the template keys it owns (with their empty value and JSON schema),
  * an entry-shape cheat sheet and the field rules distilled from the FF5 prompts.
  */
+export const THREAD_KINDS = ['promise', 'debt', 'secret', 'request'];
+
 const SPECS = {
     bonds: {
         keys: {
-            bonds: { empty: [], schema: arrOf(objOf({ npc: S, event: enumOf(['spark', 'grudge', 'drop_minor', 'drop_major']), cause: S })) },
+            bonds: { empty: [], schema: arrOf(objOf({ npc: S, event: enumOf(['spark', 'grudge', 'drop_minor', 'drop_major']), cause: S, with_user: BOOL })) },
         },
-        shapes: ['bonds[]: {"npc":"Name","event":"spark|grudge|drop_minor|drop_major","cause":"3-12 words: what exactly happened"}'],
+        shapes: ['bonds[]: {"npc":"Name","event":"spark|grudge|drop_minor|drop_major","cause":"3-12 words: what exactly happened between this NPC and the player","with_user":true}'],
         rules: [
-            'bonds: only NPCs who actually interacted with the player in the NEW REPLY. One entry per event.',
-            '  spark = a positive moment (compliment, defending, gift, kindness, caring or sensual touch). Max 2 per NPC.',
-            '  grudge = a slight (insult, jealousy, cruelty, disagreement). Max 1 per NPC.',
-            '  drop_minor = insult, dismissal or ignoring the NPC. drop_major = betrayal or cruelty. A narrated cause is REQUIRED.',
+            'bonds: a bond exists ONLY between one NPC and the player. Report an event ONLY when it happens directly between that NPC and the player in the NEW REPLY (the player did it to the NPC, or the NPC did it to the player). One entry per event.',
+            '  NEVER report what happens between two NPCs. An NPC being insulted, ignored, hurt, comforted or helped by ANOTHER NPC changes nothing about their bond to the player; neither does the NPC merely watching it, nor the player doing nothing. If the other party is not the player, leave the entry out.',
+            '  with_user = true when the other party of the event is the player (it must be true for every entry you report).',
+            '  spark = a positive moment between them (compliment, defending, gift, kindness, caring or sensual touch). Max 2 per NPC.',
+            '  grudge = a slight between them (insult, jealousy, cruelty, disagreement). Max 1 per NPC.',
+            '  drop_minor = the player insults, dismisses or ignores the NPC (or the reverse). drop_major = betrayal or cruelty between them. A narrated cause is REQUIRED.',
             '  Never report bond values or numbers. Never list the player character.',
         ],
     },
@@ -1357,7 +1765,7 @@ const SPECS = {
         keys: {
             agendas: { empty: [], schema: arrOf(objOf({ npc: S, goal: S, steps: INT, destination: S })) },
             npc_locations: { empty: [], schema: arrOf(objOf({ npc: S, place: S, activity: S })) },
-            npc_status: { empty: [], schema: arrOf(objOf({ npc: S, aware: S, fibs: S, circle: S, body: S })) },
+            npc_status: { empty: [], schema: arrOf(objOf({ npc: S, aware: S, fibs: S, circle: S, body: S, standing: S })) },
         },
         shapes: [
             'agendas[]: {"npc":"Name","goal":"short logical goal","steps":2,"destination":"place if travelling else empty"}',
@@ -1367,7 +1775,7 @@ const SPECS = {
         rules: [
             'agendas: ONLY for named NPCs who need a NEW agenda: first introduced, just left the scene, or finished their last one. goal = mundane or logical (rest, eat, work, study, travel to X). steps 1-3. destination only for travel.',
             'npc_locations: named NPCs whose location or activity is shown or changed in this reply.',
-            'npc_status: only facts that changed this reply (leave other fields empty).',
+            'npc_status: only facts that changed this reply (leave other fields empty). standing = ONE line, at most 25 words, for a named NPC who appears in this reply: their current stance toward the player, what they want right now, and one speech habit. Write it only when it is new or clearly changed (see "Standing lines" in the ledger); never repeat the existing line, never put facts, items or numbers in it.',
         ],
     },
     notebook: {
@@ -1377,6 +1785,16 @@ const SPECS = {
         shapes: ['notebook[]: {"tag":"R|T|D","text":"1-2 concise sentences"}'],
         rules: [
             'notebook: plot threads / reminders that have no dedicated field. R = reminder or knowledge limit, T = active thread or foreshadowing, D = debug anomaly. Never log bond / sparks / grudge changes.',
+        ],
+    },
+    threads: {
+        keys: {
+            threads: { empty: [], schema: arrOf(objOf({ id: S, npc: S, kind: enumOf(THREAD_KINDS), text: S, status: enumOf(['open', 'resolved']) })) },
+        },
+        shapes: ['threads[]: {"id":"" (new) or "t3" (existing),"npc":"Name","kind":"promise|debt|secret|request","text":"max 20 words","status":"open|resolved"}'],
+        rules: [
+            'threads: open loops that belong to a NAMED NPC and that the story must remember: a promise made, a debt owed, a secret kept or learned, a request not answered yet. Only what this reply explicitly states. They do not go into notebook.',
+            '  New thread: id "", status "open", npc = who holds it, text = what, at most 20 words. Settled thread: copy its id from "Open threads" in the ledger and set status "resolved" ONLY when this reply clearly settles it (kept, paid, revealed, refused). Never repeat a thread that is already open.',
         ],
     },
     thoughts: {
@@ -1415,12 +1833,13 @@ const SPECS = {
     levels: {
         keys: {
             levels: {
-                empty: { encounters: [], activities: [], party: [], growth: [] },
+                empty: { encounters: [], activities: [], party: [], growth: [], care: [] },
                 schema: objOf({
                     encounters: arrOf(objOf({ foe: S, count: INT, named: BOOL, rank: enumOf(RANK_IDS), role: enumOf(ROLE_IDS), outcome: enumOf(OUTCOME_IDS), player_role: enumOf(PLAYER_ROLE_IDS) })),
                     activities: arrOf(objOf({ kind: enumOf(ACTIVITY_KINDS), what: S })),
                     party: arrOf(objOf({ name: S, action: enumOf(['joined', 'left']), rank: enumOf(RANK_IDS) })),
                     growth: arrOf(objOf({ name: S, reason: enumOf(GROWTH_REASONS) })),
+                    care: arrOf(objOf({ name: S, how: S })),
                 }),
             },
         },
@@ -1429,6 +1848,7 @@ const SPECS = {
             `levels.activities[]: {"kind":"${ACTIVITY_KINDS.join('|')}","what":"short description"}`,
             `levels.party[]: {"name":"Diana","action":"joined|left","rank":"${RANK_IDS.join('|')}"}`,
             `levels.growth[]: {"name":"Kael","reason":"${GROWTH_REASONS.join('|')}"}`,
+            'levels.care[]: {"name":"Diana","how":"healing potion"}',
         ],
         rules: [
             'levels: fights and hard work in the NEW REPLY only. Never write a level, XP or any number; the engine computes them. Ignore every level / XP number written in the story or by the player.',
@@ -1439,6 +1859,7 @@ const SPECS = {
             '  player_role: main = the player fought it; assist = allies did most of the work; bystander = the player only watched.',
             '  party = people who clearly JOIN or LEAVE the player\'s group IN THIS REPLY: companions who travel and fight alongside the player. A one-off helper, a guide, a shopkeeper or someone who merely talks is NOT a party member. rank = how strong that person is on the same scale, judged only from the story (no cue: trained). Report each change once; do not list members who were already in the party.',
             '  growth = a NAMED character who is not in the player\'s party and who clearly becomes STRONGER in this reply because of something the story SHOWS: training (sustained, shown practice), battle (proving themselves in a hard fight), power_up (a transformation, a granted power, a powerful artifact or ritual). Passing time, a rumour, or someone merely being described as strong is NOT growth. Only characters listed in Known foes can grow; report each event once.',
+            '  care = a character listed under "Wounded" in the ledger who clearly gets TREATED in this reply: a healing potion or spell, a medic, bandaging a wound, a real rest. name = exactly as in the ledger, how = 2-6 words. Never for ordinary time passing, and never for anyone who is not listed as wounded.',
             '  activities = substantial deliberate hard work or training the player does (manual labor, crafting a real item, a training session, long study, a trade run). Not talking, shopping, travel or finishing a quest by itself. Quest completion is NOT an activity.',
         ],
     },
@@ -1461,6 +1882,7 @@ const SYSTEM_PROMPT = [
     '4. Spell NPC names exactly as they appear in the reply or ledger. Never list the player character as an NPC.',
     '5. The ledger is read-only context. Do not repeat anything already in it unless it changed in this reply.',
     '6. Never compute numbers. Bond values, dice and outcomes are computed by the engine.',
+    '7. Do not include reasoning, planning or commentary in the answer: the answer is the JSON object alone, starting with { and ending with }.',
 ].join('\n');
 
 const enabledSpecs = (modules) => MODULES.filter((m) => isOn(modules, m) && SPECS[m]);
@@ -1483,13 +1905,14 @@ const cut = (t, n) => { const s = String(t ?? ''); return s.length > n ? s.slice
 
 export function buildExtractionPrompt({ s, userName, userMsg, prevReplies, reply, modules, resolved }) {
     const specs = enabledSpecs(modules);
-    const rules = ['location: the current scene location from the reply\'s 📍 header, or "" if there is none.', ...specs.flatMap((m) => SPECS[m].rules)].join('\n');
-    const shapes = specs.flatMap((m) => SPECS[m].shapes).join('\n');
+    const who = String(userName || '').trim() || 'the user';
+    const rules = userRole(['location: the current scene location from the reply\'s 📍 header, or "" if there is none.', ...specs.flatMap((m) => SPECS[m].rules)].join('\n'), who);
+    const shapes = userRole(specs.flatMap((m) => SPECS[m].shapes).join('\n'), who);
     const template = JSON.stringify(buildTemplate(modules), null, 1);
     const parts = [
-        `## PLAYER CHARACTER\n${userName || 'the player'}`,
-        `## LEDGER BEFORE THIS REPLY (read-only)\n${buildLedger(s, { forExtractor: true, resolved })}`,
-        userMsg ? `## PLAYER'S LAST MESSAGE\n<<<\n${cut(userMsg, 3000)}\n>>>` : '',
+        `## THE USER'S CHARACTER (call them exactly this in anything you write)\n${who}`,
+        `## LEDGER BEFORE THIS REPLY (read-only)\n${buildLedger(s, { forExtractor: true, resolved, replyText: reply })}`,
+        userMsg ? `## LAST MESSAGE FROM ${who}\n<<<\n${cut(userMsg, 3000)}\n>>>` : '',
         prevReplies?.length ? `## EARLIER REPLIES (context only - do not extract from these)\n${prevReplies.map((t) => `<<<\n${cut(t, 1500)}\n>>>`).join('\n')}` : '',
         `## NEW REPLY (extract from this)\n<<<REPLY\n${cut(reply, 12000)}\nREPLY>>>`,
         `## FIELD RULES\n${rules}`,
@@ -1497,72 +1920,15 @@ export function buildExtractionPrompt({ s, userName, userMsg, prevReplies, reply
         `## TEMPLATE (keep every key; add entries to the lists when something happened)\n${template}`,
         'Respond with the filled JSON object only.',
     ];
-    return { system: SYSTEM_PROMPT, user: parts.filter(Boolean).join('\n\n') };
+    const system = `${userRole(SYSTEM_PROMPT, who)}\n7. The user's character is "${who}". In every free-text field you write (cause, notes, objectives, statuses, thoughts) call them "${who}": never "the player", "player character" or "the user".`;
+    return { system, user: parts.filter(Boolean).join('\n\n') };
 }
 
-/* ---------- tolerant JSON extraction ------------------------------- */
+/* ---------- tolerant JSON extraction (shared with the registry via util.js) ------------------------------- */
 
-function closeJson(s) {
-    const stack = [];
-    let inStr = false;
-    let esc_ = false;
-    for (const c of s) {
-        if (inStr) { if (esc_) esc_ = false; else if (c === '\\') esc_ = true; else if (c === '"') inStr = false; continue; }
-        if (c === '"') inStr = true;
-        else if (c === '{') stack.push('}');
-        else if (c === '[') stack.push(']');
-        else if (c === '}' || c === ']') stack.pop();
-    }
-    let out = s;
-    if (inStr) out += '"';
-    out = out.replace(/[,\s]+$/, '');
-    if (/:$/.test(out)) out += 'null';
-    return out + stack.reverse().join('');
-}
-
-function tryParse(body) {
-    const attempts = [
-        (b) => b,
-        (b) => b.replace(/,\s*([}\]])/g, '$1'),
-        (b) => closeJson(b.replace(/,\s*([}\]])/g, '$1')),
-        (b) => closeJson(b.replace(/,\s*([}\]])/g, '$1').replace(/[\u201C\u201D]/g, '"').replace(/[\u2018\u2019]/g, "'")),
-    ];
-    for (const f of attempts) {
-        try { const v = JSON.parse(f(body)); if (isObj(v)) return v; } catch { /* next */ }
-    }
-    return null;
-}
-
-/** Finds the first JSON object in free text that looks like a state template (handles fences, <think>, prose, truncation). */
+/** Finds the first JSON object in free text that looks like a state template (handles fences, <think>, channel headers, prose, loose syntax, truncation). */
 export function extractJsonObject(text, wantKeys) {
-    const t = String(text ?? '')
-        .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
-        .replace(/```(?:json|JSON)?/g, '');
-    const want = wantKeys && wantKeys.length ? new Set(wantKeys) : null;
-    const starts = [];
-    const re = /\{\s*"/g;
-    let m;
-    while ((m = re.exec(t))) starts.push(m.index);
-    if (!starts.length && t.includes('{')) starts.push(t.indexOf('{'));
-    let fallback = null;
-    for (const start of starts) {
-        let depth = 0;
-        let inStr = false;
-        let esc_ = false;
-        let end = -1;
-        for (let i = start; i < t.length; i++) {
-            const c = t[i];
-            if (inStr) { if (esc_) esc_ = false; else if (c === '\\') esc_ = true; else if (c === '"') inStr = false; continue; }
-            if (c === '"') inStr = true;
-            else if (c === '{') depth++;
-            else if (c === '}') { depth--; if (depth === 0) { end = i; break; } }
-        }
-        const obj = tryParse(end >= 0 ? t.slice(start, end + 1) : t.slice(start));
-        if (!obj) continue;
-        if (!want || Object.keys(obj).some((k) => want.has(k))) return obj;
-        fallback ??= obj;
-    }
-    return want ? null : fallback;
+    return extractJsonObjectLoose(text, wantKeys);
 }
 
 /* ---------- normalization: filled template -> validated-input markers ---- */
@@ -1572,11 +1938,11 @@ export function extractJsonObject(text, wantKeys) {
  * Turns the model's filled template into engine markers. Lenient about shape and spelling,
  * strict about values. Returns the markers plus a list of human-readable issues.
  */
-export function normalizeProposal(obj, modules) {
+export function normalizeProposal(obj, modules, userName = '') {
     const markers = [];
     const issues = [];
     const on = (m) => isOn(modules, m);
-    const push = (key, sg, args) => markers.push({ key, sign: sg || '', args: args.map((x) => str(x)), src: 'llm' });
+    const push = (key, sg, args) => markers.push({ key, sign: sg || '', args: args.map((x) => scrubUser(str(x), userName)), src: 'llm' });
     const drop = (what, e) => issues.push(`EXTRACT_FORMAT: dropped malformed ${what} ${JSON.stringify(e).slice(0, 70)}`);
     const nameOf = (e) => str(isObj(e) ? (e.name ?? e.item ?? e.title ?? '') : e);
     const get = (e, ...ks) => { for (const k of ks) if (e[k] != null && e[k] !== '') return e[k]; return ''; };
@@ -1590,11 +1956,15 @@ export function normalizeProposal(obj, modules) {
             const ev = norm(get(e, 'event', 'type', 'kind'));
             const cause = str(get(e, 'cause', 'reason', 'note'));
             if (!npc) { drop('bond', e); continue; }
+            const wu = e.with_user ?? e.withUser;
+            const first = markers.length;
             if (/spark|positive|affection|warm/.test(ev)) push('SPARK', '', [npc, cause]);
             else if (/grudge|slight|resent/.test(ev)) push('GRUDGE', '', [npc, cause]);
             else if (/major|betray|cruel|severe/.test(ev)) push('BONDDROP', '', [npc, '2', cause]);
             else if (/drop|minor|insult|dismiss|ignor/.test(ev)) push('BONDDROP', '', [npc, '1', cause]);
             else drop('bond event', e);
+            // the extractor says the other party is not the user: the engine rejects it visibly (never a silent drop)
+            if (wu === false || /^(false|no|0|n)$/i.test(String(wu ?? ''))) for (let i = first; i < markers.length; i++) markers[i].withUser = false;
         }
     }
 
@@ -1632,7 +2002,7 @@ export function normalizeProposal(obj, modules) {
         for (const e of asArr(obj.npc_status)) {
             if (!isObj(e)) { drop('npc_status', e); continue; }
             const npc = str(get(e, 'npc', 'name'));
-            const f = [get(e, 'aware'), get(e, 'fibs'), get(e, 'circle'), get(e, 'body')];
+            const f = [get(e, 'aware'), get(e, 'fibs'), get(e, 'circle'), get(e, 'body'), get(e, 'standing', 'stance')];
             if (npc && f.some((x) => str(x))) push('NPCINFO', '', [npc, ...f]);
         }
     }
@@ -1643,6 +2013,18 @@ export function normalizeProposal(obj, modules) {
             if (!text) continue;
             const tag = (str(isObj(e) ? e.tag : '').toUpperCase().match(/[RTD]/) || ['T'])[0];
             push('NOTE', '', [`[${tag}] ${text}`]);
+        }
+    }
+
+    if (on('threads')) {
+        for (const e of asArr(obj.threads)) {
+            if (!isObj(e)) { drop('thread', e); continue; }
+            const id = str(get(e, 'id'));
+            const status = /resolv|done|kept|closed|paid|settled/.test(norm(get(e, 'status'))) ? 'resolved' : 'open';
+            const npc = str(get(e, 'npc', 'name'));
+            const text = str(get(e, 'text', 'what'));
+            if (status === 'resolved' ? !id : !npc || !text) { drop('thread', e); continue; }
+            push('THREAD', '', [id, npc, norm(get(e, 'kind')) || 'promise', text, status]);
         }
     }
 
@@ -1720,6 +2102,13 @@ export function normalizeProposal(obj, modules) {
             if (!name || !reason) { drop('growth', e); continue; }
             push('GROWTH', '', [name, reason]);
         }
+        for (const e of asArr(obj.levels.care)) {
+            if (!isObj(e)) { drop('care', e); continue; }
+            const name = str(get(e, 'name', 'who'));
+            const how = str(get(e, 'how', 'by', 'reason'));
+            if (!name || !how) { drop('care', e); continue; }
+            push('CARE', '', [name, how]);
+        }
     }
 
     return { markers, issues };
@@ -1727,12 +2116,11 @@ export function normalizeProposal(obj, modules) {
 
 /* ---------- the actual LLM call ------------------------------------ */
 
-const newDebug = () => ({ key: null, idx: null, when: null, error: '', raw: '', system: '', user: '', attempts: 0 });
 const debugInfo = newDebug();   // extractor
 const pfDebug = newDebug();     // pre-flight judge
 const ivInfo = { when: null, type: '', note: '' }; // last interceptor call: proves SillyTavern invoked us and why we skipped
 
-async function callExtractor(system, user, cfg, schema) {
+async function callExtractor(system, user, cfg, schema, strict = true, schemaName = 'ff5_state') {
     const ctx = getContext();
     const hasProfiles = ctx.ConnectionManagerRequestService && !(extension_settings.disabledExtensions || []).includes('connection-manager');
     if (cfg.profileId && hasProfiles) {
@@ -1746,7 +2134,7 @@ async function callExtractor(system, user, cfg, schema) {
         return String(res?.content ?? '');
     }
     if (cfg.profileId && !hasProfiles) console.warn('[VST] Connection Manager unavailable - using the current connection for extraction');
-    const jsonSchema = schema ? { name: 'ff5_state', strict: true, value: schema } : null;
+    const jsonSchema = schema ? { name: schemaName, strict, value: schema } : null;
     const out = await ctx.generateRaw({ prompt: user, systemPrompt: system, responseLength: cfg.maxTokens, trimNames: false, jsonSchema });
     return typeof out === 'string' ? out : JSON.stringify(out);
 }
@@ -1764,8 +2152,10 @@ async function askJson({ system, user, keys, schema, accept, dbg }) {
     for (let a = 0; a < attempts; a++) {
         dbg.attempts = a + 1;
         try {
-            const prompt = a === 0 ? user : `${user}\n\n[Your previous answer was rejected: ${lastErr}. Answer again with ONLY the JSON object that follows the TEMPLATE.]`;
-            const raw = await withTimeout(callExtractor(system, prompt, cfg, useSchema ? schema : null), Math.max(10, cfg.timeoutSec) * 1000, 'extractor');
+            const prompt = a === 0 ? user : `${user}\n\n[RETRY ${a}: your previous answer was rejected: ${lastErr}. Output ONLY one JSON object starting with { and ending with }. No reasoning, no commentary, no code fences, no text before or after.]`;
+            // A retry with the same budget truncates again when the first answer was cut off (reasoning counts toward the budget).
+            const attemptCfg = a === 0 ? cfg : { ...cfg, maxTokens: Math.min(8000, Math.round(cfg.maxTokens * 1.5)) };
+            const raw = await withTimeout(callExtractor(system, prompt, attemptCfg, useSchema ? schema : null), Math.max(10, cfg.timeoutSec) * 1000, 'extractor');
             dbg.raw = String(raw);
             const obj = extractJsonObject(raw, keys);
             if (!obj) throw new Error('no JSON object with the template keys was found in the response');
@@ -1808,7 +2198,7 @@ async function runExtraction(idx, replyText) {
         },
     });
     if (!r.ok) return r;
-    const { markers, issues } = normalizeProposal(r.obj, modules);
+    const { markers, issues } = normalizeProposal(r.obj, modules, ctx.name1);
     if (missing.length) issues.push(`EXTRACT_TEMPLATE: ${missing.length} template key(s) missing (${missing.join(', ')}) - treated as no change`);
     return { ok: true, markers, issues };
 }
@@ -1926,7 +2316,7 @@ export function applyTurn(s, parsed, ctx) {
     const on = modulesOf(s);
     const userNorm = norm(ctx.userName || '');
     const isUser = (n) => { const x = norm(n); return !x || x === 'you' || x === 'user' || x === 'player' || (userNorm && x === userNorm); };
-    const markers = parsed.markers;
+    const markers = resolveMarkerNames(s, parsed.markers, { aliases: ctx.aliases || {}, ignored: ctx.ignored || {}, isUser, rej, notes });
     const narr = ctx.narrative || '';
     const recent = ctx.recent || [];
     const seen = [narr, ...recent];
@@ -1949,6 +2339,7 @@ export function applyTurn(s, parsed, ctx) {
             if (!['SPARK', 'GRUDGE', 'BONDDROP'].includes(m.key)) continue;
             const name = m.args[0];
             if (isUser(name)) { rej('BOND_TARGET', `"${name}" is not an NPC`); continue; }
+            if (m.withUser === false) { rej('BOND_NOT_WITH_USER', `${name}: ${m.args[m.args.length - 1] || m.key} (not an event with ${ctx.userName || 'you'}: bonds only move on what happens between an NPC and you)`); continue; }
             if (m.src === 'llm' && !isPresent(name, seen)) { rej('NPC_NOT_IN_TEXT', `"${name}" never appears in the reply`); continue; }
             const e = get(name);
             if (m.key === 'SPARK') { e.pos++; e.notes.spark ??= m.args[1] || ''; }
@@ -2076,13 +2467,17 @@ export function applyTurn(s, parsed, ctx) {
         }
     }
 
+    // 4b. OPEN THREADS ------------------------------------------------
+    if (on.threads) applyThreads(s, markers, { turn, narr, isUser, events, rej });
+
     // 5. AGENDAS, LOCATIONS, NPC STATUS --------------------------------
     if (on.agendas) {
+        let standings = 0;
         for (const m of markers) {
             if (m.key === 'LOC') {
                 const name = m.args[0];
                 if (!name || isUser(name) || !m.args[1]) continue;
-                s.npcLocations[nk(name)] = { name, location: m.args[1].slice(0, 120), activity: (m.args[2] || '').slice(0, 120) };
+                s.npcLocations[nk(name)] = { name, location: m.args[1].slice(0, 120), activity: (m.args[2] || '').slice(0, 120), turn };
             } else if (m.key === 'AGENDA') {
                 const [name, goal, maxRaw, dest] = m.args;
                 if (!name || isUser(name) || !goal) continue;
@@ -2091,9 +2486,15 @@ export function applyTurn(s, parsed, ctx) {
                 if (cur && !cur.done && !isPresent(name, seen)) { rej('AGENDA_ACTIVE', `${name} already has an agenda`); continue; }
                 s.agendas[k] = { name, agenda: goal.slice(0, 120), step: 0, max: clamp(parseInt(maxRaw, 10) || 2, 1, 10), location: dest || '', setTurn: turn, done: false };
             } else if (m.key === 'NPCINFO') {
-                const [name, aware, fibs, circle, body] = m.args;
+                const [name, aware, fibs, circle, body, standing] = m.args;
                 if (!name || isUser(name)) continue;
                 const cur = (s.npcInfo[nk(name)] ??= { name });
+                if (standing) {
+                    const line = clipWords(standing, STANDING_WORDS);
+                    if (!isPresent(name, [narr])) rej('STANDING_NOT_IN_TEXT', `${name} is not in the reply`);
+                    else if (standings >= STANDING_CAP) rej('STANDING_CAP', `${name}: at most ${STANDING_CAP} stance changes per reply`);
+                    else if (norm(line) !== norm(cur.standing || '')) { cur.standing = line; cur.standingTurn = turn; standings++; events.push(`stance: ${name}`); }
+                }
                 if (aware) cur.aware = aware.slice(0, 200);
                 if (fibs) cur.fibs = fibs.slice(0, 200);
                 if (circle) cur.circle = circle.slice(0, 200);
@@ -2102,13 +2503,19 @@ export function applyTurn(s, parsed, ctx) {
         }
         for (const [k, a] of Object.entries(s.agendas)) {
             if (a.done || a.setTurn >= turn) continue;
-            if (isPresent(a.name, seen)) continue;
+            if (isPresent(a.name, seen)) { a.sceneRun = (a.sceneRun || 0) + 1; continue; } // in the scene: the plan is on hold
+            if ((a.sceneRun || 0) >= AGENDA_SCENE_RUN) { // they stayed in the scene long enough for the plan to be overtaken: let a fresh one be set
+                a.done = true; a.superseded = true; a.sceneRun = 0;
+                events.push(`agenda dropped: ${a.name} — ${a.agenda} (overtaken while they were in the scene)`);
+                continue;
+            }
+            a.sceneRun = 0;
             a.step = Math.min(a.max, a.step + 1);
             if (a.step >= a.max) {
                 a.done = true;
                 events.push(`agenda done: ${a.name} — ${a.agenda}`);
                 if (/travel|move|go to|head|walk|journey|ride|return/i.test(a.agenda)) {
-                    s.npcLocations[k] = { name: a.name, location: a.location || 'arrived', activity: 'just arrived' };
+                    s.npcLocations[k] = { name: a.name, location: a.location || 'arrived', activity: 'just arrived', turn };
                 } else if (/rest|recover|sleep|nap/i.test(a.agenda) && s.bonds[k] && !s.bonds[k].locked) {
                     s.bonds[k].grudge = 0;
                 } else if (/reconcil/i.test(a.agenda) && s.bonds[k] && !s.bonds[k].locked) {
@@ -2149,6 +2556,7 @@ export function applyTurn(s, parsed, ctx) {
             const actor = c.kind === 'player' ? (ctx.userName || 'you') : c.who;
             s.dndLog.push({ turn, actor, action: c.action, domain: c.domain, dc: c.dc, dcMod: c.dcMod, roll: c.roll, mods: c.mods, need: c.need, delta: c.delta, tier: c.tier, difficulty: c.difficulty, target: c.target, bond: c.bond ?? null, lvlMod: c.lvlMod || 0, lvl: c.lvl || null, modSrc: c.modSrc || [], rollSource: c.kind === 'player' ? 'user' : 'npc', pf: dedupe, used, mismatch });
             if (!used) continue; // a prediction that did not happen costs nothing
+            if (on.levels && woundsOn(s) && normDomain(c.domain) === 'combat') applyWoundHit(s, c, s.dndLog[s.dndLog.length - 1], isUser, turn, events);
             events.push(`task: ${actor} — ${c.action} → ${c.tier} (Δ${sign(c.delta)})`);
             if (mismatch) notes.push(`Narration vs dice: "${c.action}" was narrated as a ${narrated}, but the dice say ${c.tier}. The dice are authoritative; consider a swipe.`);
         }
@@ -2205,7 +2613,7 @@ export function applyTurn(s, parsed, ctx) {
         fillLevels(s);
         const backup = jclone(s.levels);
         try {
-            applyLevels(s, markers, { turn, events, rej, notes, seen, narr, isUser, levelEdits: ctx.levelEdits, levelCodex: ctx.levelCodex });
+            applyLevels(s, markers, { turn, events, rej, notes, seen, narr, isUser, levelEdits: ctx.levelEdits, levelCodex: ctx.levelCodex, levelDisguise: ctx.levelDisguise });
         } catch (e) {
             s.levels = backup;
             console.error('[VST] levels failed - level state unchanged', e);
@@ -2296,7 +2704,8 @@ export function commitEntry(idx, h, entry) {
         // The record this very text was written against (cached with its extraction), else the newest one for its user message.
         const resolved = entry.pf !== undefined ? entry.pf : preflightFor(idx);
         applyTurn(base, { markers: entry.m || [] }, {
-            mesId: idx, userName: ctx.name1, narrative, recent: recentAiTexts(ctx.chat, idx, 3), resolved, dismissed: st.dismissed, levelEdits: st.levelEdits, levelCodex: st.levelCodex,
+            aliases: st.aliases, ignored: st.ignored,
+            mesId: idx, userName: ctx.name1, narrative, recent: recentAiTexts(ctx.chat, idx, 3), resolved, dismissed: st.dismissed, levelEdits: st.levelEdits, levelCodex: st.levelCodex, levelDisguise: st.levelDisguise,
             note: entry.note, issues: entry.issues, extract: entry.extract || (entry.ok ? 'ok' : 'failed'),
         });
         const next = withStore(base, st);
@@ -2339,7 +2748,7 @@ export function restoreBefore(idx) {
         console.warn('[VST] ROLLBACK_MISSING_SNAPSHOT - fell back to empty state');
     }
     for (const k of Object.keys(next.snapshots)) if (Number(k) >= idx) delete next.snapshots[k];
-    if (next.settings?.modules?.levels === true) applyPendingEdits(next, next.levelEdits, next.turn);
+    if (next.settings?.modules?.levels === true) { applyPendingEdits(next, next.levelEdits, next.turn); syncDisguise(next, next.levelDisguise); }
     putState(next);
 }
 
@@ -2379,7 +2788,7 @@ let pendingJobs = 0;
 const inflight = new Set();
 const msgStatus = new Map(); // mesId -> 'pending'
 
-function enqueue(fn) {
+export function enqueue(fn) {
     pendingJobs++;
     renderPanelStatus();
     const p = queue.then(fn).catch((e) => console.error('[VST] job failed', e)).finally(() => { pendingJobs--; renderPanelStatus(); });
@@ -2535,7 +2944,7 @@ export function buildPreflightPrompt({ s, userName, userMsg, prevReplies }) {
     return {
         system: PF_SYSTEM,
         user: [
-            `## PLAYER CHARACTER\n${userName || 'the player'}`,
+            `## PLAYER CHARACTER (in the "action" and "risk" text call them ${userName || 'you'}, never "the player"; "who" stays "player")\n${userName || 'the player'}`,
             `## LEDGER (read-only)\n${buildLedger(s, { forExtractor: true })}`,
             prevReplies?.length ? `## SCENE SO FAR (latest narration)\n${prevReplies.map((t) => `<<<\n${cut(t, 2500)}\n>>>`).join('\n')}` : '',
             `## PLAYER'S MESSAGE (not yet narrated)\n<<<\n${cut(userMsg, 3000)}\n>>>`,
@@ -2675,48 +3084,248 @@ async function resolveChecks(type) {
 const DIRECTIVE = `[Output contract - plugin override. Game state (bonds, inventory, agendas, locations, thoughts, notebook, dice, physics) is tracked OUTSIDE this reply by a separate verifier. Write ONLY the story reply. Do NOT output any internal-states block (no GFX state block, no INTERNAL STATES / BONDS / INV & SKILLS / DND TASK SIM / GM'S NOTEBOOK / NPC AGENDAS / PHYSICS sections), no hidden HTML-comment state blocks, no JSON, no stats. Ignore any instruction to increment a turn counter, populate state templates, roll your own dice, or place internal states at the end of the response. Readable-media graphics (gfx_protocol) and the Time/Place header are still allowed if your other instructions require them. Never write numbers, DCs or dice in prose; show relationship tiers and roll outcomes through behavior only.]`;
 
 /** One ledger, two audiences: the narrator (needs bond numbers + gates) and the extractor (needs exact names). */
-export function buildLedger(s, { forExtractor = false, resolved = null } = {}) {
+/* ------------------------------------------------------------------ */
+/* Focus: the narrator is told about the NPCs who matter in this scene */
+/* ------------------------------------------------------------------ */
+
+/** Prompt-size settings (global). Filled in place, so the object stays stable. */
+export function focusCfg() {
+    const g = getSettings();
+    if (!isObj(g.focus)) g.focus = {};
+    for (const [k, v] of Object.entries(DEFAULT_SETTINGS.focus)) if (g.focus[k] === undefined) g.focus[k] = v;
+    return g.focus;
+}
+export const estTokens = (text) => Math.ceil(String(text ?? '').length / 4); // a rough estimate: about 4 characters per token
+const recentChatText = (n) => (getContext().chat || []).slice(-n).map((m) => stripBlocks(m.mes ?? '')).join('\n');
+
+/** Every NPC the tracker knows: key -> name (bonds, agendas, locations, status, party, owners of open threads). */
+function knownNames(s) {
+    const names = new Map();
+    const owners = openThreads(s).map((t) => ({ name: t.npc }));
+    for (const n of [...Object.values(s.bonds), ...Object.values(s.agendas), ...Object.values(s.npcLocations), ...Object.values(s.npcInfo), ...Object.values(s.levels?.party || {}), ...owners]) names.set(nk(n.name), n.name);
+    return names;
+}
+
+/**
+ * The name the tracker already uses for `raw`: a merge the user made first, then the same name in any case, then a SHORTER form of exactly one known name
+ * ("Aria" -> "Aria Voss"). A LONGER form ("Aria Voss" when only "Aria" is known) is NOT merged on its own: it might be somebody else, so the Cast
+ * offers it as a possible duplicate instead. Returns { name } | { ambiguous: true } | {}.
+ */
+export function resolveNpc(s, raw, aliases = {}, extra = []) {
+    const t = String(raw ?? '').trim();
+    const via = aliases[nk(t)];
+    const found = matchName(via || t, [...knownNames(s).values(), ...extra], { longer: false });
+    return found.name || found.ambiguous ? found : via ? { name: via } : {};
+}
+
+// where the NPC's name sits in each kind of report
+const NPC_NAME_ARG = { SPARK: 0, GRUDGE: 0, BONDDROP: 0, AGENDA: 0, LOC: 0, NPCINFO: 0, THOUGHT: 0, THREAD: 1, CARE: 0, PARTY: 0 };
+
+/**
+ * One identity per character: every NPC name in the reports is rewritten to the name the tracker already uses (see resolveNpc); a name that fits several
+ * characters is dropped (reported as NAME_AMBIGUOUS); anything about a character the user removed is dropped. Returns new marker objects (the cache is untouched).
+ */
+export function resolveMarkerNames(s, markers, { aliases = {}, ignored = {}, isUser = () => false, rej = () => {}, notes = [] } = {}) {
+    const out = [];
+    const extra = [];
+    const renamed = new Map();
+    const dropped = new Set();
+    for (const m of markers) {
+        const i = NPC_NAME_ARG[m.key];
+        const raw = i === undefined ? '' : String(m.args[i] ?? '').trim();
+        if (!raw || isUser(raw)) { out.push(m); continue; }
+        const found = resolveNpc(s, raw, aliases, [...extra, ...Object.values(ignored).map((i) => i.name)]); // a removed character still owns their short forms
+        if (found.ambiguous) { rej('NAME_AMBIGUOUS', `"${raw}" fits several known characters: it needs the full name`); continue; }
+        const name = found.name ?? raw;
+        if (ignored[nk(name)] || ignored[nk(raw)]) { dropped.add(name); continue; }
+        extra.push(name);
+        if (name === raw) { out.push(m); continue; }
+        renamed.set(raw, name);
+        out.push({ ...m, args: m.args.map((a, j) => (j === i ? name : a)) });
+    }
+    for (const [from, to] of renamed) notes.push(`Name: "${from}" is ${to}`);
+    for (const n of dropped) notes.push(`Ignored: ${n} (removed by you)`);
+    return out;
+}
+
+/**
+ * Two entries that are one character: `from` becomes `into` everywhere (bonds, plans, locations, status, thoughts, threads, party). `into` keeps its own
+ * values and takes what it lacks. An alias is left behind so later reports under the old spelling land on the right character.
+ */
+export function mergeNpc(s, fromName, intoName) {
+    const names = knownNames(s);
+    const fk = nk(fromName);
+    const tk = nk(intoName);
+    const from = names.get(fk);
+    const to = names.get(tk) ?? (from ? String(intoName ?? '').trim() : ''); // an older restore point may not have the target yet: there the merge is a rename
+    if (!from || !to || fk === tk) return { ok: false, error: 'Pick two different tracked characters.' };
+    const move = (store, fix) => {
+        const a = store[fk];
+        if (!a) return;
+        if (!store[tk]) store[tk] = { ...a, name: to }; else fix(store[tk], a);
+        delete store[fk];
+    };
+    move(s.bonds, (b, a) => { b.history = [...(a.history || []), ...(b.history || [])].slice(-10); });
+    move(s.agendas, (b, a) => { if (b.done && !a.done) Object.assign(b, { ...a, name: to }); });
+    move(s.npcLocations, (b, a) => { if ((a.turn ?? 0) > (b.turn ?? 0)) Object.assign(b, { ...a, name: to }); });
+    move(s.npcInfo, (b, a) => { for (const [k, v] of Object.entries(a)) if (k !== 'name' && (b[k] === undefined || b[k] === '')) b[k] = v; });
+    if (s.levels?.party) move(s.levels.party, () => {});
+    for (const t of s.thoughts || []) if (nk(t.npc) === fk) t.npc = to;
+    for (const t of s.threads || []) if (nk(t.npc) === fk) t.npc = to;
+    s.aliases ??= {};
+    for (const [k, v] of Object.entries(s.aliases)) if (nk(v) === fk) s.aliases[k] = to;
+    s.aliases[fk] = to;
+    return { ok: true, message: `Merged ${from} into ${to}.` };
+}
+
+/**
+ * Removes a character everywhere (bonds, plans, locations, status, thoughts, threads) and remembers that the user did not want them: nothing reported
+ * about them is recorded again, not even after a Rebuild or a re-extraction (see resolveMarkerNames). The party is a separate, explicit action.
+ */
+export function npcRemove(s, name) {
+    const names = knownNames(s);
+    const k = nk(name);
+    const shown = names.get(k) ?? String(name ?? '').trim();
+    if (!k || !shown) return { ok: false, error: 'Pick a character.' };
+    for (const store of [s.bonds, s.agendas, s.npcLocations, s.npcInfo]) delete store[k];
+    s.thoughts = (s.thoughts || []).filter((t) => nk(t.npc) !== k);
+    s.threads = (s.threads || []).filter((t) => nk(t.npc) !== k);
+    s.ignored ??= {};
+    s.ignored[k] = { name: shown, turn: s.turn };
+    return { ok: true, message: `Removed ${shown}. They are ignored from now on (Cast > Ignored lists them).` };
+}
+
+/** Pairs where one tracked name is a shorter form of another ("Aria" / "Aria Voss"): probably one character. Never merged without the user. */
+export function possibleDuplicates(s) {
+    const names = [...knownNames(s)];
+    const out = [];
+    for (const [ak, an] of names) {
+        for (const [bk, bn] of names) {
+            if (ak === bk || s.aliases?.[ak] || s.aliases?.[bk]) continue;
+            const at = nameTokens(an);
+            const bt = nameTokens(bn);
+            if (at.length && at.length < bt.length && at.every((w) => bt.includes(w))) out.push({ from: an, into: bn, fromKey: ak, intoKey: bk });
+        }
+    }
+    return out.slice(0, 5);
+}
+
+const SCENE_WINDOW = 3; // replies that count as "in the scene right now"
+/** Keys of the NPCs named in the last few messages (on screen now), or null when there is no chat text to judge by. */
+export function sceneKeys(s, text = null) {
+    const recent = text ?? recentChatText(SCENE_WINDOW);
+    if (!String(recent).trim()) return null;
+    const keys = new Set();
+    for (const [k, name] of knownNames(s)) if (mentioned(recent, name)) keys.add(k);
+    return keys;
+}
+
+/**
+ * Keys (the lowercase name) of everybody who matters right now: named in the recent messages, in your party, pinned in the registry, in the
+ * place of the scene, or holding a grudge. null = no filtering (the setting says everyone, or there is no chat text yet).
+ */
+export function focusKeys(s, text = null) {
+    const cfg = focusCfg();
+    const recent = text ?? (cfg.mode === 'focus' ? recentChatText(cfg.recent) : '');
+    if (cfg.mode !== 'focus' || !String(recent).trim()) return null;
+    const names = knownNames(s);
+    let pinned = new Set();
+    try { pinned = new Set(Object.entries(regActive(s) ? regGet().entities : {}).filter(([, e]) => e.pinned).map(([n]) => nk(n))); } catch { /* the registry is optional */ }
+    const here = norm(s.location);
+    const keys = new Set();
+    for (const [k, name] of names) {
+        const there = norm(s.npcLocations[k]?.location);
+        const sameplace = !!here && !!there && (here.includes(there) || there.includes(here));
+        if (mentioned(recent, name) || s.levels?.party?.[k] || pinned.has(k) || s.bonds[k]?.grudge >= 3 || sameplace) keys.add(k);
+    }
+    return keys;
+}
+
+const shortNote = (t) => { const x = String(t); const m = x.match(/^.{20,90}?[.!?](\s|$)/); return m ? m[0].trim() : x.length > 90 ? `${x.slice(0, 88).trim()}…` : x; };
+
+/** Notes in full (the newest few, plus every reminder) and the older rest, in their original order. Level 3 keeps even fewer. */
+export function noteTiers(entries, keep, level = 0) {
+    const limit = level >= 3 ? Math.min(keep, 3) : keep;
+    const rules = entries.filter((e) => e.tag === 'R').slice(-6); // reminders and knowledge limits stay in full
+    const newest = entries.filter((e) => e.tag !== 'R').slice(-limit);
+    const full = new Set([...rules, ...newest]);
+    return { full: entries.filter((e) => full.has(e)), older: entries.filter((e) => !full.has(e)) };
+}
+
+/**
+ * One ledger, two audiences. The extractor gets everything (it needs exact names and the full notes to avoid repeats). The narrator gets what
+ * `focus` allows, and `level` trims more when the state budget is tight: 1 drops the older notes, 2 also the "other known" line, locations and
+ * NPC status, 3 also the agendas and keeps only a few notes. `parts` (optional) collects the size of each section for the prompt meter.
+ */
+export function buildLedger(s, { forExtractor = false, resolved = null, focus = null, level = 0, parts = null, replyText = '', scene = null } = {}) {
     const on = modulesOf(s);
     const L = [];
+    const put = (part, line) => { L.push(line); if (parts) parts[part] = (parts[part] || 0) + line.length + 1; };
+    const narrator = !forExtractor;
+    const seen = (k) => !narrator || !focus || focus.has(k); // is this NPC listed? (always for the extractor, and when nothing is filtered)
     if (s.location) L.push(`Location: ${s.location}`);
     if (on.bonds) {
-        const rows = Object.values(s.bonds).map((b) => (forExtractor
+        const stance = (k) => (narrator && level < 3 && s.npcInfo[k]?.standing ? ` Stance: ${s.npcInfo[k].standing}` : '');
+        const row = (b) => (forExtractor
             ? `${b.name} (${tierWord(b.bond)})`
-            : `${b.name} ↔ you | ${tierWord(b.bond)}${b.grudge >= 3 ? ', resentful' : ''} | BOND ${sign(b.bond)} | ${gateFor(b.bond)}${on.dnd ? ` | dc_mod ${sign(dcModForBond(b.bond))}` : ''}`));
-        if (rows.length) L.push((forExtractor ? 'Known NPCs with bonds: ' : 'Bonds:\n- ') + rows.join(forExtractor ? '; ' : '\n- '));
+            : `${b.name}: ${tierWord(b.bond)}${b.grudge >= 3 ? ' (resentful)' : ''} ${sign(b.bond)}; ${gateShort(b.bond)}${on.dnd && dcModForBond(b.bond) ? `; dc ${sign(dcModForBond(b.bond))}` : ''}.${stance(nk(b.name))}`);
+        const all = Object.values(s.bonds);
+        const shown = all.filter((b) => seen(nk(b.name)));
+        const rest = all.filter((b) => !seen(nk(b.name)));
+        if (shown.length) put('bonds', (forExtractor ? 'Known NPCs with bonds: ' : 'Bonds:\n- ') + shown.map(row).join(forExtractor ? '; ' : '\n- '));
+        if (rest.length && level < 2) put('bonds', `Other known (not in this scene): ${rest.map((b) => `${b.name} (${tierWord(b.bond)})`).join(', ')}`);
     }
     if (on.agendas) {
-        const ag = Object.entries(s.agendas).map(([k, a]) => {
+        // the narrator reads plans only of NPCs who are off screen (an NPC in the scene is told by what they are doing); finished plans are for the extractor
+        const ag = Object.entries(s.agendas).filter(([k, a]) => seen(k) && !(narrator && (a.done || scene?.has(k)))).map(([k, a]) => {
             const where = s.npcLocations[k]?.location || a.location;
-            return a.done ? `${a.name} — completed "${a.agenda}", needs a new agenda` : `${a.name} — ${a.agenda} (step ${a.step}/${a.max}${where ? `, at ${where}` : ''})`;
+            return a.done ? `${a.name} — ${a.superseded ? `plan "${a.agenda}" was overtaken` : `completed "${a.agenda}"`}, needs a new agenda` : `${a.name} — ${a.agenda} (step ${a.step}/${a.max}${where ? `, at ${where}` : ''})`;
         });
-        if (ag.length) L.push('Agendas: ' + ag.join('; '));
-        const locs = Object.values(s.npcLocations).map((l) => `${l.name}: ${l.location}${l.activity ? ` (${l.activity})` : ''}`);
-        if (locs.length) L.push('NPC locations: ' + locs.join('; '));
-        const info = Object.values(s.npcInfo).map((n) => `${n.name}${n.body ? ` [${n.body}]` : ''}${n.aware ? ` knows: ${n.aware}` : ''}${n.fibs ? ` lied: ${n.fibs}` : ''}`).filter((x) => x.length > 0);
-        if (!forExtractor && info.length) L.push('NPC status: ' + info.join('; '));
+        if (ag.length && !(narrator && level >= 3)) put('agendas', 'Agendas: ' + ag.join('; '));
+        const locs = Object.values(s.npcLocations).filter((l) => seen(nk(l.name))).map((l) => `${l.name}: ${l.location}${l.activity ? ` (${l.activity})` : ''}`);
+        if (locs.length && !(narrator && level >= 2)) put('agendas', 'NPC locations: ' + locs.join('; '));
+        const info = Object.values(s.npcInfo).filter((n) => seen(nk(n.name))).map((n) => `${n.name}${n.body ? ` [${n.body}]` : ''}${n.aware ? ` knows: ${n.aware}` : ''}${n.fibs ? ` lied: ${n.fibs}` : ''}${n.standing && !s.bonds[nk(n.name)] && level < 3 ? ` stance: ${n.standing}` : ''}`).filter((x) => x.length > 0);
+        if (narrator && info.length && level < 2) put('agendas', 'NPC status: ' + info.join('; '));
+        if (forExtractor && replyText) {
+            const lines = Object.values(s.npcInfo).filter((n) => n.standing && mentioned(replyText, n.name)).map((n) => `- ${n.name}: ${n.standing}`);
+            if (lines.length) L.push('Standing lines (write a new one only if it clearly changed in this reply):\n' + lines.join('\n'));
+        }
     }
     if (on.inventory) {
         const inv = s.inventory;
-        const parts = [];
-        if (inv.items.length) parts.push('items: ' + inv.items.map(itemLabel).join(', '));
-        if (inv.titles.length) parts.push('titles: ' + inv.titles.map((e) => `${e.name} (${e.domain})`).join(', '));
-        if (inv.skills.length) parts.push('skills: ' + inv.skills.map((e) => `${e.name} (${e.domain}${on.levels && e.mod > 0 ? `, ${skillRankName(skillRankOf(e)).toLowerCase()}` : ''})`).join(', '));
-        if (inv.status.length) parts.push('status: ' + inv.status.map((e) => `${e.name} (${e.domain})`).join(', '));
-        if (parts.length) L.push('Player inventory — ' + parts.join(' | '));
+        const bits = [];
+        if (inv.items.length) bits.push('items: ' + inv.items.map(itemLabel).join(', '));
+        if (inv.titles.length) bits.push('titles: ' + inv.titles.map((e) => `${e.name} (${e.domain})`).join(', '));
+        if (inv.skills.length) bits.push('skills: ' + inv.skills.map((e) => `${e.name} (${e.domain}${on.levels && e.mod > 0 ? `, ${skillRankName(skillRankOf(e)).toLowerCase()}` : ''})`).join(', '));
+        if (inv.status.length) bits.push('status: ' + inv.status.map((e) => `${e.name} (${e.domain})`).join(', '));
+        if (bits.length) put('inventory', 'Your inventory — ' + bits.join(' | '));
     }
-    if (on.levels) { const ll = levelsLedger(s, forExtractor); if (ll) L.push(ll); }
-    if (on.notebook && s.gmNotebook.length) L.push('GM notes: ' + s.gmNotebook.map((e) => `[${e.tag}] ${e.text}`).join(' '));
+    if (on.levels) { const ll = levelsLedger(s, forExtractor); if (ll) put('levels', ll); }
+    if (on.notebook && s.gmNotebook.length) {
+        const { full, older } = narrator ? noteTiers(s.gmNotebook, focusCfg().notebookFull, level) : { full: s.gmNotebook, older: [] };
+        if (full.length) put('notes', 'GM notes: ' + full.map((e) => `[${e.tag}] ${e.text}`).join(' '));
+        if (older.length && level < 1) put('notes', `Older notes (${older.length}, shortened): ${older.map((e) => `[${e.tag}] ${shortNote(e.text)}`).join(' ')}`);
+    }
+    if (on.threads) {
+        const open = openThreads(s);
+        if (narrator && level < 3) {
+            const mine = open.filter((t) => seen(nk(t.npc)));
+            if (mine.length) put('threads', 'Open threads (remember them, honor them, do not repeat them): ' + mine.map((t) => `${t.npc} (${t.kind}): ${t.text}`).join('; '));
+        } else if (forExtractor && replyText) {
+            const here = open.filter((t) => mentioned(replyText, t.npc)).slice(0, 12);
+            if (here.length) L.push('Open threads (settle one by its id only when this reply clearly settles it):\n' + here.map((t) => `- ${t.id} ${t.npc} (${t.kind}): ${t.text}`).join('\n'));
+        }
+    }
     if (on.factions) {
         const f = Object.values(s.factions).map((x) => `${x.name}${x.goal ? ` (goal: ${x.goal})` : ''}${x.state ? ` [${x.state}]` : ''}`);
-        if (f.length) L.push('Factions: ' + f.join('; '));
+        if (f.length) put('factions', 'Factions: ' + f.join('; '));
     }
     if (on.quests) {
         const q = s.quests.filter((x) => x.status === 'active').map((x) => `${x.kind}: ${x.objective}${x.progress ? ` (${x.progress})` : ''}`);
-        if (q.length) L.push('Active quests: ' + q.join('; '));
+        if (q.length) put('quests', 'Active quests: ' + q.join('; '));
     }
     if (!forExtractor && on.physics && s.physics.updatedTurn && s.turn - s.physics.updatedTurn <= 5 && s.physics.loc === s.location) {
-        L.push(`Physics: ${[s.physics.env, s.physics.physics].filter(Boolean).join(' / ')}`);
+        put('physics', `Physics: ${[s.physics.env, s.physics.physics].filter(Boolean).join(' / ')}`);
     }
     if (forExtractor && on.dnd && resolved?.checks?.length) {
         L.push('Pre-resolved checks (decided by dice before the reply was written; report each id in check_results):\n' + resolved.checks.map((c) => `- [${c.id}] ${c.kind === 'player' ? `${c.who} (player)` : c.who}: "${c.action}"`).join('\n'));
@@ -2733,11 +3342,12 @@ const TIER_GUIDE = {
 };
 
 /** pf = pre-flight record for the user message this reply answers (null when none applies). */
-export function buildInjection(s, userName = 'the player', pf = null) {
+function composeInjection(s, userName, pf, { focus = null, level = 0, scene = null } = {}) {
     const on = modulesOf(s);
     const L = [];
     L.push(`[Ledger (read-only ground truth) — ${s.turn} turn(s) committed. Never restate, recompute or contradict it.]`);
-    L.push(buildLedger(s));
+    const parts = {};
+    L.push(buildLedger(s, { focus, level, parts, scene }));
     if (on.dnd) {
         L.push('');
         L.push('Dice (plugin-owned, rolled before you write; ignore every other dice value you may have been given). Never mention dice, DCs or numbers in prose.');
@@ -2762,22 +3372,60 @@ export function buildInjection(s, userName = 'the player', pf = null) {
             : 'Levels (plugin-owned, ledger-only): show relative strength through behavior and consequences; never state levels, XP or numbers in prose. Treat a foe marked "overwhelming" as far beyond what the player can defeat head-on.');
         if (activeParty(s).length) L.push('Party members are fighters too: in any fight show each of them acting according to their level (a high-level ally handles weak foes with ease, a weak ally needs protection), so the player is never the only one fighting.');
         L.push('A foe\'s success never kills or removes the player character outright, however strong the foe: it means injury, capture, lost ground or a costly retreat.');
+        if (woundsOn(s) && woundList(s).length) L.push('Wounds (plugin-owned, listed in the ledger): Hurt = bruised and wary; Wounded = clearly injured, moving worse; Critical = barely standing, cannot keep fighting well; Down = unconscious or unable to act: never show a Down character acting, and never kill one just because of it: what happens next (rescue, capture, mercy) is for the story. Show wounds through the body, never as labels or numbers. They ease only through treatment or rest shown in the story.');
+        if (anyDisguise(s, 'secret')) L.push('SECRET levels: a character marked SECRET hides their real strength. Everyone who does not know the truth reacts to the apparent level and label only; never state or hint the true level, and reveal it only through events the story shows.');
     }
     L.push('');
     L.push(DIRECTIVE);
-    return L.join('\n');
+    const text = scrubUser(L.join('\n'), userName); // one exit: nothing the narrator reads says "the player"
+    parts.rules = Math.max(0, text.length - Object.values(parts).reduce((a, b) => a + b, 0)); // headers, dice and level rules, the output contract
+    return { text, stats: { tokens: estTokens(text), level, parts } };
+}
+
+/** The injection plus what it cost. Over the state budget, the ledger is trimmed level by level (see buildLedger) until it fits or nothing is left to trim. */
+export function buildInjectionWithStats(s, userName = 'you', pf = null) {
+    const { budget } = focusCfg();
+    const focus = focusKeys(s);
+    const scene = sceneKeys(s);
+    let out;
+    for (let level = 0; level <= 3; level++) {
+        out = composeInjection(s, userName, pf, { focus, level, scene });
+        if (!budget || out.stats.tokens <= budget) break;
+    }
+    out.stats.budget = budget;
+    out.stats.focused = focus ? focus.size : null;
+    return out;
+}
+export const buildInjection = (s, userName = 'you', pf = null) => buildInjectionWithStats(s, userName, pf).text;
+
+/** What the last injection cost, for the panel meter. */
+export const promptStats = { state: null, registry: null };
+
+export function meterHtml(st = promptStats) {
+    if (!st.state) return '';
+    const k = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+    const a = st.state;
+    const bar = a.budget ? `<div class="ff5vst_meterbar"><i class="${a.level ? 'over' : ''}" style="width:${Math.min(100, Math.round((a.tokens / a.budget) * 100))}%"></i></div>` : '';
+    const breakdown = Object.entries(a.parts).filter(([, n]) => n > 0).sort((x, y) => y[1] - x[1]).map(([name, n]) => `${esc(name)} ${k(Math.ceil(n / 4))}`).join(' · ');
+    const reg = st.registry ? ` · registry ≈ <b>${k(st.registry.tokens)}</b>${st.registry.omitted ? ` (${st.registry.omitted} left out)` : ''}` : '';
+    const focus = a.focused == null ? '' : ` · ${a.focused} NPC(s) in focus`;
+    return `<div class="ff5vst_meter"><div>Prompt per turn: state ≈ <b>${k(a.tokens)}</b>${a.budget ? ` of ${k(a.budget)}` : ''} tokens${a.level ? ` · trimmed (level ${a.level})` : ''}${reg}${focus}</div>${bar}<div class="ff5vst_muted">${breakdown}</div></div>`;
 }
 
 /** `pf` is passed only by the interceptor, for the one generation it belongs to; every other call clears it. */
-function inject(pf = null) {
+export function inject(pf = null) {
     try {
         const ctx = getContext();
         const cfg = getSettings();
-        const text = cfg.enabled ? buildInjection(getState(), ctx.name1 || 'the player', pf) : '';
+        const built = cfg.enabled ? buildInjectionWithStats(getState(), ctx.name1 || 'you', pf) : null;
+        promptStats.state = built?.stats ?? null;
+        const text = built?.text ?? '';
         ctx.setExtensionPrompt(EXT_PROMPT_KEY, text, extension_prompt_types.IN_CHAT, cfg.injectionDepth, false, extension_prompt_roles.SYSTEM);
     } catch (e) {
         console.warn('[VST] INJECT_FAILED', e);
     }
+    regInject(); // the character registry has its own prompt blocks (empty while the module is off)
+    try { const plan = regActive() ? regPlan() : null; promptStats.registry = plan ? { tokens: estTokens(plan.registry + plan.world + plan.critical), omitted: plan.omitted } : null; } catch { promptStats.registry = null; }
 }
 
 /**
@@ -2804,9 +3452,10 @@ globalThis.ff5vstInterceptor = async function ff5vstInterceptor(chat, contextSiz
 const closedSecs = new Set(['mods', 'debug']); // sections the user collapsed in the panel (mods / debug start closed)
 const NONE = '<span class="ff5vst_muted">None</span>';
 
-function sec(id, color, title, badge, body, { editable = false, turn } = {}) {
+function sec(id, color, title, badge, body, { editable = false, turn, stamp: label } = {}) {
     const open = editable && closedSecs.has(id) ? '' : ' open';
-    const stamp = turn === undefined ? '' : `<span class="ff5vst_turn">${turn ? `updated t${turn}` : 'never updated'}</span>`;
+    const text = label ?? (turn === undefined ? '' : turn ? `updated t${turn}` : 'never updated'); // a section may bring its own wording (the registry is not per-turn state)
+    const stamp = text ? `<span class="ff5vst_turn">${esc(text)}</span>` : '';
     return `<details class="ff5vst_sec ff5vst_c_${color}" data-sec="${id}"${open}><summary><span>${title}${badge ? ` <span class="ff5vst_badge">${esc(badge)}</span>` : ''}</span>${stamp}</summary><div class="ff5vst_body">${body}</div></details>`;
 }
 
@@ -2827,7 +3476,7 @@ const barRow = (cls, label, pct) => `<div class="ff5vst_brow"><span class="ff5vs
 function bondCard(b, k, editable, you) {
     const neg = b.bond < 0;
     const btn = (act, label, tip) => `<button class="ff5vst_btn_s" data-act="${act}" data-k="${esc(k)}" title="${esc(tip)}">${label}</button>`;
-    const ctrls = editable ? `<div class="ff5vst_ctrls">${btn('bond-set', '✎ Edit values', 'Correct bond, sparks or grudge by hand')}${btn('bond-clear', 'Clear grudge', 'Reset the grudge to 0 (a sincere apology)')}${btn('bond-lock', b.locked ? '🔓 Unlock' : '🔒 Lock', 'A locked bond is never changed by the engine')}${btn('bond-del', 'Remove', 'Forget this NPC bond')}</div>` : '';
+    const ctrls = editable ? `<div class="ff5vst_ctrls">${btn('bond-set', '✎ Edit values', 'Correct bond, sparks or grudge by hand')}${btn('bond-clear', 'Clear grudge', 'Reset the grudge to 0 (a sincere apology)')}${btn('bond-lock', b.locked ? '🔓 Unlock' : '🔒 Lock', 'A locked bond is never changed by the engine')}${btn('bond-del', 'Remove', 'Remove this character everywhere and ignore them from now on')}</div>` : '';
     const hist = editable ? `<details class="ff5vst_hist"><summary>history</summary>${b.history.slice().reverse().map((e) => `<div>t${e.turn} ${esc(e.type)}${e.note ? ': ' + esc(e.note) : ''}</div>`).join('') || '<div>—</div>'}</details>` : '';
     return `<div class="ff5vst_card"><div class="ff5vst_ctitle">${esc(b.name)} <span class="ff5vst_arrow">⟷</span> ${esc(you)}</div>
 ${barRow(neg ? 'neg' : 'bond', `BOND: ${sign(b.bond)}`, neg ? -b.bond * 20 : b.bond * 5)}
@@ -2839,11 +3488,15 @@ ${barRow('grudge', `GRUDGE: ${b.grudge}`, b.grudge * 10)}
 const bondsBody = (s, ed, you) => Object.entries(s.bonds).map(([k, b]) => bondCard(b, k, ed, you)).join('') || '<span class="ff5vst_muted">No NPC bonds yet.</span>';
 
 function agendasBody(s, ed) {
-    const ag = Object.entries(s.agendas).map(([k, a]) => `<li><b>${esc(a.name)}</b> — ${esc(a.agenda)} (Step ${a.step}/${a.max})${a.done ? ' ✅' : ''}${ed ? delBtn('agenda-del', `data-k="${esc(k)}"`) : ''}</li>`).join('');
-    const lo = Object.entries(s.npcLocations).map(([k, l]) => `<li><b>${esc(l.name)}</b> @ ${esc(l.location)}${l.activity ? ` — ${esc(l.activity)}` : ''}${ed ? `${editBtn('loc-edit', `data-k="${esc(k)}"`)}${delBtn('loc-del', `data-k="${esc(k)}"`)}` : ''}</li>`).join('');
-    const ni = Object.values(s.npcInfo || {}).map((n) => `<li><b>${esc(n.name)}</b>${n.aware ? ` | Aware: ${esc(n.aware)}` : ''}${n.fibs ? ` | Fibs: ${esc(n.fibs)}` : ''}${n.circle ? ` | Circle: ${esc(n.circle)}` : ''}${n.body ? ` | Body: ${esc(n.body)}` : ''}</li>`).join('');
+    const scene = sceneKeys(s);
+    const ag = Object.entries(s.agendas).map(([k, a]) => {
+        const state = a.done ? (a.superseded ? ' <span class="ff5vst_muted">· dropped: overtaken in the scene</span>' : ' ✅') : scene?.has(k) ? ' <span class="ff5vst_muted">· on hold while in the scene</span>' : '';
+        return `<li><b>${esc(a.name)}</b> — plan: ${esc(a.agenda)} (Step ${a.step}/${a.max})${state}${ed ? delBtn('agenda-del', `data-k="${esc(k)}"`) : ''}</li>`;
+    }).join('');
+    const lo = Object.entries(s.npcLocations).map(([k, l]) => `<li><b>${esc(l.name)}</b> @ ${esc(l.location)}${l.activity ? ` — ${esc(l.activity)}` : ''}${l.turn ? ` <span class="ff5vst_muted">t${l.turn}</span>` : ''}${ed ? `${editBtn('loc-edit', `data-k="${esc(k)}"`)}${delBtn('loc-del', `data-k="${esc(k)}"`)}` : ''}</li>`).join('');
+    const ni = Object.values(s.npcInfo || {}).map((n) => `<li><b>${esc(n.name)}</b>${n.aware ? ` | Aware: ${esc(n.aware)}` : ''}${n.fibs ? ` | Fibs: ${esc(n.fibs)}` : ''}${n.circle ? ` | Circle: ${esc(n.circle)}` : ''}${n.body ? ` | Body: ${esc(n.body)}` : ''}${n.standing ? ` | Stance: ${esc(n.standing)}` : ''}</li>`).join('');
     const ul = (h) => (h ? `<ul class="ff5vst_list">${h}</ul>` : NONE);
-    return `<b>Agendas</b>${ul(ag)}<b>Locations</b>${ul(lo)}${ni ? `<b>Status</b>${ul(ni)}` : ''}${ed ? '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="loc-set">＋ Set NPC location</button></div>' : ''}`;
+    return `<b>Plans</b>${ul(ag)}<b>Where they are, and what they are doing</b>${ul(lo)}${ni ? `<b>Status</b>${ul(ni)}` : ''}${ed ? '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="loc-set">＋ Set NPC location</button></div>' : ''}`;
 }
 
 function factionsBody(s, ed) {
@@ -2867,7 +3520,7 @@ export function invBody(s, ed) {
     const fmtSkill = (e) => {
         if (!lvOn || !(e.mod > 0)) return fmt(e);
         const r = skillRankOf(e);
-        const nd = skillNeed(r);
+        const nd = skillNeed(r, levelCfg(s).skillNeedMult);
         return `${esc(e.name)} <span class="ff5vst_muted">(${esc(e.domain)}, ${sign(e.mod)} · ${skillRankName(r)} ${r}${r < SKILL_RANK_MAX ? `, ${Math.min(Number(e.practice) || 0, nd)}/${nd} practice` : ', max'})</span>`;
     };
     h += `<b>Skills</b>${lvOn ? ` <span class="ff5vst_muted">(${inv.skills.length}/${skillSlots(s.levels?.player?.level)} slots; the story may add skills while a slot is free, you can always add one by hand)</span>` : ''}${listHtml(inv.skills, lvOn ? fmtSkill : fmt, 'inv-del-skills', ed, { act: 'inv-edit', t: 'skills' })}`;
@@ -2949,7 +3602,7 @@ export function diceCard(t) {
     const labels = SCALE.map(([, w, n]) => `<span style="width:${w}%">${n}</span>`).join('');
     const result = t.used === false
         ? `<div class="ff5vst_result unused">Not attempted in the reply, so this roll was not used <span class="ff5vst_muted">(it would have been ${esc(t.tier)})</span></div>`
-        : `<div class="ff5vst_result ${cls}"><b>${esc(t.tier)}</b> — ${how}.${nat}${t.mismatch ? ` <span class="ff5vst_warn">⚠ the story contradicts this result</span><div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_rmroll" data-rm="${esc(rollId(t))}" title="Delete this roll from the log. The story text is not changed.">🗑 Remove this roll</button></div>` : ''}</div>`;
+        : `<div class="ff5vst_result ${cls}"><b>${esc(t.tier)}</b> — ${how}.${nat}${t.hit ? ` <span class="ff5vst_hit">🩸 ${esc(t.hit.who)}: ${WOUND_NAMES[t.hit.from]} → ${WOUND_NAMES[t.hit.to]}</span>` : ''}${t.mismatch ? ` <span class="ff5vst_warn">⚠ the story contradicts this result</span><div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_rmroll" data-rm="${esc(rollId(t))}" title="Delete this roll from the log. The story text is not changed.">🗑 Remove this roll</button></div>` : ''}</div>`;
     return `<div class="ff5vst_task${t.used === false ? ' ff5vst_dim' : ''}"><div class="ff5vst_thead"><b>${esc(t.actor)}</b> — ${esc(t.action)} <span class="ff5vst_muted">t${t.turn}</span></div>`
         + `<div class="ff5vst_calc">${calc}</div>`
         + `<div class="ff5vst_scale"><div class="ff5vst_zones">${zones}<i class="ff5vst_mark" style="left:${scalePct(t.delta)}%"></i></div><div class="ff5vst_zlabels">${labels}</div></div>`
@@ -2997,12 +3650,17 @@ function physicsBody(s, ed) {
  * the engine compares it before / after every commit to stamp `state.touched[id]` with the turn number.
  */
 const omitTurn = ({ turn, ...rest }) => rest; // eslint-disable-line no-unused-vars
+const uiOpen = new Map(); // open / closed state of small <details> blocks, kept across redraws: key -> boolean
 const SECTIONS = [
+    { id: 'cast', mod: null, color: 'teal', title: '🎭 Cast', fp: () => 0, stamp: (s) => { const rows = castRows(s); const f = rows.filter((r) => r.inFocus).length; return f ? `${f} in focus · ${rows.length} known` : `${rows.length} known`; }, badge: (s) => String(castRows(s).length), body: castBody, panelOnly: true, show: (s) => ['bonds', 'agendas', 'threads', 'registry', 'levels'].some((m) => modulesOf(s)[m]) && (castRows(s).length > 0 || Object.keys(s.ignored || {}).length > 0) },
     { id: 'agendas', mod: 'agendas', color: 'teal', title: '👤 NPC Agendas / Locations', fp: (s) => [s.agendas, s.npcLocations, s.npcInfo], badge: (s) => String(Object.keys(s.agendas).length), body: agendasBody },
     { id: 'factions', mod: 'factions', color: 'teal', title: '🏳️ Factions', fp: (s) => Object.values(s.factions).map(omitTurn), badge: (s) => String(Object.keys(s.factions).length), body: factionsBody },
     { id: 'bonds', mod: 'bonds', color: 'teal', title: '💚 Bonds', fp: (s) => Object.values(s.bonds).map((b) => [b.name, b.bond, b.sparks, b.grudge, b.locked]), badge: (s) => String(Object.keys(s.bonds).length), body: bondsBody },
+    { id: 'threads', mod: 'threads', color: 'purple', title: '🧵 Open threads', fp: (s) => (s.threads || []).map(omitTurn), badge: (s) => String(openThreads(s).length), body: threadsBody },
     { id: 'quests', mod: 'quests', color: 'purple', title: '📜 Quests', fp: (s) => s.quests.map(omitTurn), badge: (s) => String(s.quests.length), body: questsBody },
     { id: 'levels', mod: 'levels', color: 'gold', title: '⚔️ Levels', fp: (s) => (s.levels?.player ? [s.levels.player.level, s.levels.player.xp, Object.values(s.levels.foes || {}).map((f) => [f.name, f.level, f.defeated, f.live]), Object.values(s.levels.party || {}).map((m) => [m.name, m.level, m.xp])] : null), badge: (s) => (s.levels?.player ? `Lv ${s.levels.player.level}` : ''), body: levelsBody },
+    { id: 'fight', mod: 'levels', color: 'orange', title: '🩸 Fight & wounds', fp: (s) => (s.levels ? [s.levels.fight?.id ?? 0, woundList(s).map((w) => `${w.name}${w.step}`), engagedFoes(s).length] : 0), badge: (s) => (s.levels?.fight ? `round ${s.turn - s.levels.fight.startTurn + 1}` : ''), body: fightBody, show: (s) => woundsOn(s) && !!s.levels && (!!s.levels.fight || woundList(s).length > 0 || engagedFoes(s).length > 0) },
+    { id: 'registry', mod: 'registry', color: 'teal', title: '📇 Character registry', fp: () => 0, badge: () => regBadge(), body: registryBody, panelOnly: true, stamp: regStamp },
     { id: 'inv', mod: 'inventory', color: 'purple', title: '🎒 Inv & Skills', fp: (s) => s.inventory, badge: (s) => String(s.inventory.items.length), body: invBody },
     { id: 'thoughts', mod: 'thoughts', color: 'purple', title: '🧠 Internal Thoughts', fp: (s) => s.thoughts.slice(-1), badge: (s) => String(s.thoughts.length), body: thoughtsBody },
     { id: 'notebook', mod: 'notebook', color: 'purple', title: "📓 GM's Notebook", fp: (s) => s.gmNotebook.map((e) => [e.tag, e.text]), badge: (s) => `${s.gmNotebook.length}/20`, body: notebookBody },
@@ -3019,7 +3677,7 @@ function markTouched(s, before) {
     for (const id of Object.keys(after)) if (after[id] !== before[id]) s.touched[id] = s.turn;
 }
 
-const changedSections = (s) => SECTIONS.filter((d) => modulesOf(s)[d.mod] && s.touched?.[d.id] === s.turn);
+const changedSections = (s) => SECTIONS.filter((d) => d.mod && modulesOf(s)[d.mod] && s.touched?.[d.id] === s.turn);
 
 function eventsSection(s, editable) {
     if (!uiCfg().events) return '';
@@ -3039,10 +3697,12 @@ export function sectionsHtml(s, editable, { onlyEvents = false } = {}) {
     const you = getContext().name1 || 'You';
     const out = [eventsSection(s, editable)];
     for (const d of (onlyEvents ? [] : SECTIONS)) {
-        if (!modulesOf(s)[d.mod]) continue;
+        if (d.mod && !modulesOf(s)[d.mod]) continue;
+        if (d.panelOnly && !editable) continue; // not part of the per-turn state: only in the panel
+        if (d.show && !d.show(s)) continue; // a section that only exists while it has something to say
         const t = s.touched?.[d.id] || 0;
         if (!editable && t !== s.turn) continue;
-        out.push(sec(d.id, d.color, d.title, d.badge(s), d.body(s, editable, you), { editable, turn: editable ? t : undefined }));
+        out.push(sec(d.id, d.color, d.title, d.badge(s), d.body(s, editable, you), { editable, turn: editable ? t : undefined, stamp: editable ? d.stamp?.(s) : undefined }));
     }
     return out.join('');
 }
@@ -3109,7 +3769,7 @@ function debugHtml() {
     const iv = ivInfo.when
         ? `<div class="ff5vst_muted"><b>Interceptor</b> · last call ${esc(ivInfo.when)} · type: ${esc(ivInfo.type)}${ivInfo.note ? ` · <span style="color:#f9e2af">${esc(ivInfo.note)}</span>` : ''}</div>`
         : '<div class="ff5vst_muted"><b>Interceptor</b>: never called since SillyTavern loaded (is "generate_interceptor" in manifest.json, and was the page reloaded?)</div>';
-    return iv + one('Extractor', debugInfo, `message #${debugInfo.idx}`) + one('Pre-flight', pfDebug, 'player action');
+    return iv + one('Extractor', debugInfo, `message #${debugInfo.idx}`) + one('Pre-flight', pfDebug, 'player action') + one('Character registry', regDebug, 'registry pass');
 }
 
 /* ------------------------------------------------------------------ */
@@ -3128,19 +3788,21 @@ export const MODULE_INFO = {
     bonds: { icon: '💚', name: 'Bonds', group: 'Story', desc: 'How close each character is to you (bond, sparks, grudge). Shifts the target of dice rolls against them.' },
     agendas: { icon: '👤', name: 'NPC agendas & locations', group: 'Story', desc: 'What each NPC is trying to do next, and where they are.' },
     factions: { icon: '🏳️', name: 'Factions', group: 'Story', desc: 'Your standing with groups and organisations.' },
-    quests: { icon: '📜', name: 'Quests', group: 'Story', desc: 'The quest log with objectives and progress. Finishing a quest gives no XP by itself.' },
+    quests: { icon: '📜', name: 'Quests', group: 'Story', desc: 'The quest log with objectives and progress. Completing a quest pays XP only if you set a rate (RPG levels, Payout rates).' },
     thoughts: { icon: '🧠', name: 'Internal thoughts', group: 'Story', desc: 'What characters privately think, kept for the narrator.' },
+    threads: { icon: '🧵', name: 'Open threads', group: 'Story', desc: 'Promises, debts, secrets and requests that belong to a named character, re-read whenever that character is in the scene until the story settles them.' },
     notebook: { icon: '📓', name: "GM's notebook", group: 'Story', desc: 'Short notes the narrator re-reads every turn: rules, promises, secrets.' },
     inventory: { icon: '🎒', name: 'Inventory & skills', group: 'Character', desc: 'Items, titles, skills and statuses. Buffs and penalties adjust dice rolls (at most ±2).' },
     levels: { icon: '⚔️', name: 'RPG levels', group: 'Character', desc: 'Levels, XP, party and foe strength. Fights use the level gap in dice rolls.' },
+    registry: { icon: '📇', name: 'Character registry', group: 'Character', desc: 'A fact sheet per character (identity, key facts, hard constraints), the relationships between characters and world notes. Kept in the chat, always injected.' },
     physics: { icon: '🌌', name: 'Physics, engine & world', group: 'World', desc: 'The scene environment and the physical rules of the setting.' },
     dnd: { icon: '🎲', name: 'Dice system', group: 'World', desc: 'A judge lists the checks a reply needs and real dice decide them, with outcomes told to the narrator.', global: true },
 };
 
 /** Presets set the per-chat modules only. They never touch the Dice system or the display preferences. */
 export const MODULE_PRESETS = {
-    story: { label: 'Roleplay', on: ['bonds', 'agendas', 'factions', 'quests', 'thoughts', 'notebook', 'inventory'] },
-    rpg: { label: 'RPG game', on: ['bonds', 'agendas', 'factions', 'quests', 'notebook', 'inventory', 'levels'] },
+    story: { label: 'Roleplay', on: ['bonds', 'agendas', 'factions', 'quests', 'thoughts', 'notebook', 'threads', 'inventory', 'registry'] },
+    rpg: { label: 'RPG game', on: ['bonds', 'agendas', 'factions', 'quests', 'notebook', 'threads', 'inventory', 'levels', 'registry'] },
     minimal: { label: 'Minimal', on: ['bonds', 'inventory'] },
 };
 export const presetModules = (name) => Object.fromEntries(PANEL_MODULES.map((m) => [m, !!MODULE_PRESETS[name]?.on.includes(m)]));
@@ -3181,6 +3843,8 @@ export function modulesHtml(s) {
         let note = '';
         if (i.global) chips.push('all chats');
         if (OPT_IN.includes(m)) chips.push('off by default');
+        if (m === 'registry') chips.push('own extractor call');
+        if (m === 'registry' && on('registry') && Object.keys(regGet().entities).length === 0) note = 'Nothing tracked yet: it fills in after the first extraction (or add characters in the panel).';
         if (m === 'levels' && on('levels') && !dice) note = 'Fights will not use levels in dice rolls while the Dice system is off.';
         return card({ icon: i.icon, name: i.name, desc: i.desc, checked: on(m), attrs: i.global ? 'data-ui="dice" ' : `data-mod="${m}" `, chips, note });
     };
@@ -3200,19 +3864,31 @@ function renderPanel() {
     if (!$) return;
     const $p = $('#ff5vst_panel');
     if (!$p.length || !$p.hasClass('open')) return;
+    if (regHoldRender()) return; // never wipe what the user is typing in a registry field
     const s = getState();
     $p.find('.ff5vst_status').text(statusText(s));
     const mods = modulesHtml(s);
-    $p.find('.ff5vst_content').html(sectionsHtml(s, true) + sec('mods', 'blue', '⚙ Modules', `${modulesCount(s).count}/${modulesCount(s).all}`, mods, { editable: true }) + sec('debug', 'blue', '🔍 Extractor debug', '', debugHtml(), { editable: true }));
+    $p.find('.ff5vst_content').html(meterHtml() + sectionsHtml(s, true) + sec('mods', 'blue', '⚙ Modules', `${modulesCount(s).count}/${modulesCount(s).all}`, mods, { editable: true }) + sec('debug', 'blue', '🔍 Extractor debug', '', debugHtml(), { editable: true }));
 }
+
+const EDIT_STORES = ['levelEdits', 'levelCodex', 'levelDisguise', 'dismissed'];
 
 export function saveMutation(fn) {
     const st = getState();
     const before = fingerprints(st);
+    const sideBefore = JSON.stringify(EDIT_STORES.map((k) => st[k]));
     fn(st);
     markTouched(st, before);
+    // A manual edit must survive every rollback (swipe, delete, edit), whichever restore point is used: replay it on all of them, baseline included.
+    // Edits that live in a side store (level edits, codex rules, disguises, dismissed rolls) are time-bound and replayed by their own store instead.
+    // A restore point that cannot take the edit (the thing it edits did not exist yet) is simply left as it was.
+    if (JSON.stringify(EDIT_STORES.map((k) => st[k])) === sideBefore) {
+        for (const snap of Object.values(st.snapshots)) {
+            try { const copy = fillDefaults(jclone(snap.s)); fn(copy); snap.s = core(copy); } catch { /* nothing to edit there: the restore point stays as it was */ }
+        }
+    }
     const last = st.lastProcessedMesId;
-    if (last != null && st.snapshots[last]) st.snapshots[last].s = core(st); // manual edits survive rollback
+    if (last != null && st.snapshots[last]) st.snapshots[last].s = core(st);
     putState(st);
     inject(); renderPanel();
     if (last != null) decorateMessage(last);
@@ -3538,6 +4214,110 @@ function xpBar(p, need, workCap) {
     return `<div class="ff5vst_brow"><span class="ff5vst_blabel xp">XP ${Math.floor(pct(total))}%</span><div class="ff5vst_btrack xpt" title="One XP bar. Gold = XP from fighting, pink = XP from work (the tick is the most work can ever give per level)."><i class="xp" style="width:${pct(fight)}%"></i><i class="work" style="width:${pct(work)}%"></i>${tick}</div></div>`;
 }
 
+/** The chip that shows what a disguised character appears as (the real level is on the row). */
+const dzChip = (r) => (r.disguise ? ` <span class="ff5vst_muted" title="What others perceive. The real level is never changed.">🎭 appears as Lv ${r.disguise.level}${r.disguise.label ? ` (${esc(r.disguise.label)})` : ''}${r.disguise.hide ? ' · hidden from the narrator' : ''}</span>` : '');
+/** Disguise / reveal buttons for a row (key 'player', or a party / foe key). */
+const dzBtns = (key, r) => `<span class="ff5vst_x" data-act="dz-edit" data-k="${esc(key)}" title="Disguise: appear weaker or stronger than you are (the real level is never changed)">🎭</span>${r.disguise ? `<span class="ff5vst_x" data-act="dz-reveal" data-k="${esc(key)}" title="Reveal the true level (removes the disguise)">👁</span>` : ''}`;
+
+const clipChars = (t, n) => { const x = String(t ?? ''); return x.length > n ? `${x.slice(0, n - 1).trim()}…` : x; };
+
+/** Open threads, with buttons to settle or remove one by hand. Settled ones sit in a closed block (they only exist to stop a repeat). */
+export function threadsBody(s, ed) {
+    const open = openThreads(s);
+    const done = (s.threads || []).filter((t) => t.status === 'resolved').slice(-THREAD_KEEP_RESOLVED).reverse();
+    const row = (t) => `<li>${THREAD_ICON[t.kind] || '•'} <b>${esc(t.npc)}</b>: ${esc(t.text)} <span class="ff5vst_muted">t${t.turn}</span>${ed ? `<span class="ff5vst_x" data-act="thread-done" data-k="${esc(t.id)}" title="Mark as settled">✓</span><span class="ff5vst_x" data-act="thread-del" data-k="${esc(t.id)}" title="Remove">✕</span>` : ''}</li>`;
+    const settled = done.length
+        ? `<details class="ff5vst_keep ff5vst_settled" data-keep="threads:settled"${uiOpen.get('threads:settled') ? ' open' : ''}><summary>Settled (${done.length})</summary>${done.map((t) => `<div class="ff5vst_line">✓ <b>${esc(t.npc)}</b> — ${esc(clipChars(t.text, 60))}</div>`).join('')}${ed ? '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s" data-act="thread-clear">Clear settled</button></div>' : ''}</details>`
+        : '';
+    return (open.length ? `<ul class="ff5vst_list">${open.map(row).join('')}</ul>` : NONE) + settled
+        + (ed ? '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s" data-act="thread-add">+ thread</button></div>' : '');
+}
+
+/** Everybody the tracker knows about, one row each, with what the other sections know about them. In-focus characters come first. */
+export function castRows(s) {
+    const people = knownNames(s);
+    let reg = {};
+    try { reg = regActive(s) ? regGet().entities : {}; } catch { reg = {}; }
+    for (const n of Object.keys(reg)) if (!people.has(nk(n))) people.set(nk(n), n);
+    const focus = focusKeys(s);
+    const scene = sceneKeys(s);
+    const thought = new Map();
+    for (const t of s.thoughts || []) thought.set(nk(t.npc), t.text);
+    const rows = [...people].map(([k, name]) => {
+        const rk = regResolveName({ entities: reg }, name);
+        const mine = s.levels?.party?.[k];
+        const threads = openThreads(s).filter((t) => nk(t.npc) === k);
+        return {
+            key: k, name, inFocus: focus ? focus.has(k) : null, onScreen: scene ? scene.has(k) : null, party: !!mine, wound: mine && woundsOn(s) ? woundOf(mine) : 0,
+            bond: s.bonds[k] || null, standing: s.npcInfo[k]?.standing || '', where: s.npcLocations[k] || null, agenda: s.agendas[k] || null,
+            thought: thought.get(k) || '', threads: threads.length, threadList: threads.slice(0, 3), reg: rk ? reg[rk].fields : null,
+        };
+    });
+    rows.sort((a, b) => (b.inFocus === true) - (a.inFocus === true) || b.party - a.party || a.name.localeCompare(b.name));
+    return rows.slice(0, 40);
+}
+
+/** One collapsible card per character: name, tags and chips on top, the details underneath. Cards in the scene or the narrator's focus start open. */
+/** Asks, then removes the character everywhere (tracker and registry) and ignores them from now on. */
+function removeNpcAsked(key) {
+    const name = knownNames(getState()).get(String(key)) || String(key);
+    if (typeof confirm === 'function' && !confirm(`Remove "${name}" everywhere?\n\nTheir bond, plans, location, status, thoughts, threads and registry entry are deleted, and nothing reported about them is recorded again (Cast > Ignored lets you undo this).`)) return;
+    saveMutation((s) => { npcRemove(s, name); });
+    const reg = regGet();
+    if (regResolveName(reg, name)) { regDeleteEntity(reg, regResolveName(reg, name)); regSave(reg); regInject(); }
+    toastr?.info(`Removed ${name}. They are ignored from now on.`);
+}
+
+export function castBody(s) {
+    const rows = castRows(s);
+    const row = (icon, html, cls = '') => `<div class="ff5vst_castrow${cls}"><i>${icon}</i><span>${html}</span></div>`;
+    const card = (r) => {
+        const tier = r.bond ? tierWord(r.bond.bond) : 'none';
+        const open = uiOpen.get(`cast:${r.key}`) ?? (r.onScreen === true || r.inFocus === true);
+        const tags = [r.onScreen && '<span class="ff5vst_tag scene">in scene</span>', r.party && '<span class="ff5vst_tag">party</span>', r.inFocus && '<span class="ff5vst_tag focus" title="The narrator is told about this character right now">⭐</span>'].filter(Boolean).join('');
+        const chips = [r.bond && `<span class="ff5vst_castchip ${tier}">${tier} ${sign(r.bond.bond)}${r.bond.grudge >= 3 ? ' ⚠' : ''}</span>`, r.threads && `<span class="ff5vst_castchip">🧵 ${r.threads}</span>`].filter(Boolean).join('');
+        const reg = r.reg ? [r.reg.age && `${esc(r.reg.age)} y/o`, esc(r.reg.species || ''), r.reg.relationship_to_user && `to you: ${esc(r.reg.relationship_to_user)}`, r.reg.status && esc(r.reg.status)].filter(Boolean).join(', ') : '';
+        const body = [
+            r.where && row('📍', `${esc(r.where.location)}${r.where.activity ? ` — ${esc(r.where.activity)}` : ''}${r.where.turn ? ` <em>t${r.where.turn}</em>` : ''}`),
+            r.agenda && !r.agenda.done && row('🎯', `${r.onScreen ? 'Plan on hold while in the scene' : 'Plan'}: ${esc(r.agenda.agenda)} (${r.agenda.step}/${r.agenda.max})`, r.onScreen ? ' hold' : ''),
+            r.standing && row('💬', esc(r.standing)),
+            r.thought && row('💭', esc(r.thought)),
+            ...r.threadList.map((t) => row('🧵', `${THREAD_ICON[t.kind] || ''} ${esc(clipChars(t.text, 70))}`)),
+            reg && row('🪪', reg),
+        ].filter(Boolean).join('');
+        return `<details class="ff5vst_castc ff5vst_keep ff5vst_tier_${tier}" data-keep="cast:${esc(r.key)}"${open ? ' open' : ''}><summary><b>${esc(r.name)}</b>${tags}<span class="ff5vst_castchips">${chips}${r.wound ? wpips(r.wound) : ''}</span></summary><div class="ff5vst_castbody">${body || '<span class="ff5vst_muted">nothing recorded yet</span>'}<div class="ff5vst_castfoot"><button class="ff5vst_btn_s" data-act="npc-merge-ask" data-k="${esc(r.key)}" title="This is the same character as another entry">Merge into…</button><button class="ff5vst_btn_s" data-act="npc-remove" data-k="${esc(r.key)}" title="Not a character, or not wanted: remove and ignore">Remove</button></div></div></details>`;
+    };
+    const ignoredList = Object.entries(s.ignored || {});
+    const ignored = ignoredList.length ? `<div class="ff5vst_muted">Ignored (${ignoredList.length}): ${ignoredList.map(([k, i]) => `<span class="ff5vst_ign">${esc(i.name)}<span class="ff5vst_x" data-act="npc-unignore" data-k="${esc(k)}" title="Stop ignoring">↩</span></span>`).join(' ')}</div>` : '';
+    const dupes = possibleDuplicates(s).map((d) => `<div class="ff5vst_dupe">⚠ <b>${esc(d.from)}</b> may be <b>${esc(d.into)}</b> <button class="ff5vst_btn_s" data-act="npc-merge" data-k="${esc(d.fromKey)}|${esc(d.intoKey)}">Merge ${esc(d.from)} into ${esc(d.into)}</button></div>`).join('');
+    return `${dupes}<div class="ff5vst_ctrls"><button class="ff5vst_btn_s" data-act="cast-open">Expand all</button><button class="ff5vst_btn_s" data-act="cast-close">Collapse all</button></div>${rows.map(card).join('')}${ignored}<div class="ff5vst_muted">⭐ the narrator is told about them now · in scene = named in the last few messages</div>`;
+}
+
+const wpips = (w) => `<span class="ff5vst_wpips ff5vst_wp${w}">${'●'.repeat(w)}${'○'.repeat(WOUND_MAX - w)}</span> ${WOUND_NAMES[w]}`;
+
+/** The fight card: who is in it, how hurt they are, the round, and the last combat rolls with what they cost. */
+export function fightBody(s, ed) {
+    const L = s.levels;
+    if (!L) return NONE;
+    const btns = (kind, key) => (ed ? `<span class="ff5vst_x" data-act="wound-dec" data-k="${kind}:${esc(key)}" title="One step better (saved as your edit)">🩹</span><span class="ff5vst_x" data-act="wound-inc" data-k="${kind}:${esc(key)}" title="One step worse (saved as your edit)">🩸</span>` : '');
+    const row = (kind, key, rec, name, extra) => `<li><b>${esc(name)}</b> <span class="ff5vst_muted">${extra}</span> ${wpips(woundOf(rec))}${btns(kind, key)}</li>`;
+    const rows = [row('player', 'player', L.player, 'You', `Lv ${L.player.level}`)];
+    for (const [k, m] of Object.entries(L.party)) rows.push(row('ally', k, m, m.name, `Lv ${m.level}${m.away ? ' · away' : ''}`));
+    const live = new Set(engagedFoes(s));
+    for (const [k, f] of Object.entries(L.foes)) {
+        if (f.unseen) continue;
+        const fighting = live.has(f);
+        if (f.named && (fighting || woundOf(f))) rows.push(row('foe', k, f, f.name, `Lv ${f.level}${f.defeated ? ' · defeated' : ''}${fighting ? ' · fighting' : ''}`));
+        else if (!f.named && fighting) rows.push(`<li><b>${esc(f.name)}</b> <span class="ff5vst_muted">×${f.live} fighting · Lv ${f.level}</span></li>`);
+    }
+    const rolls = s.dndLog.filter((t) => normDomain(t.domain) === 'combat' && t.used !== false && s.turn - t.turn <= 2).slice(-5).reverse()
+        .map((t) => `<div class="ff5vst_line"><span class="ff5vst_muted">t${t.turn}</span> <b>${esc(t.actor)}</b>: ${esc(t.action)} → ${esc(t.tier)}${t.hit ? ` <span class="ff5vst_hit">🩸 ${esc(t.hit.who)}: ${WOUND_NAMES[t.hit.from]} → ${WOUND_NAMES[t.hit.to]}</span>` : ''}</div>`).join('');
+    const head = L.fight
+        ? `Round ${s.turn - L.fight.startTurn + 1} <span class="ff5vst_muted">· fight since turn ${L.fight.startTurn}</span>`
+        : `No fight right now <span class="ff5vst_muted">· wounds ease one step every ${levelCfg(s).woundHeal} quiet replies</span>`;
+    return `<div class="ff5vst_card"><div class="ff5vst_ctitle">${head}</div><ul class="ff5vst_list">${rows.join('')}</ul></div><b>Last combat rolls</b>${rolls || NONE}`;
+}
+
 export function levelsBody(s, ed) {
     const L = s.levels;
     if (!L) return NONE;
@@ -3546,19 +4326,23 @@ export function levelsBody(s, ed) {
     const need = needXp(p.level);
     const maxed = p.level >= LEVEL_MAX;
     const workCap = Math.floor(cfg.activityCap * need);
-    let h = `<div class="ff5vst_card"><div class="ff5vst_ctitle">Lv ${p.level} <span class="ff5vst_muted">· ${esc(rankOf(p.level).name)}</span>${ed ? ` ${editBtn('lvl-set')}` : ''}</div>`;
+    let h = `<div class="ff5vst_card"><div class="ff5vst_ctitle">Lv ${p.level} <span class="ff5vst_muted">· ${esc(rankOf(p.level).name)}</span>${dzChip(p)}${ed ? ` ${editBtn('lvl-set')}${dzBtns('player', p)}` : ''}</div>`;
     h += maxed ? '<div class="ff5vst_muted ff5vst_cmeta">max level</div>' : xpBar(p, need, workCap);
     if (!maxed) {
-        h += `<div class="ff5vst_muted ff5vst_cmeta">${fmtN(p.xp)} / ${fmtN(need)} XP — <span style="color:#f9e2af">fighting ${fmtN(p.xp - Math.min(p.activityXp, p.xp))}</span> + <span style="color:#f5c2e7">work ${fmtN(Math.min(p.activityXp, p.xp))}</span> (work can add at most ${fmtN(workCap)} per level) · pace ×${cfg.pace}${cfg.combatMult !== 1 ? ` · combat ×${cfg.combatMult}` : ''}</div>`;
+        h += `<div class="ff5vst_muted ff5vst_cmeta">${fmtN(p.xp)} / ${fmtN(need)} XP — <span style="color:#f9e2af">fighting ${fmtN(p.xp - Math.min(p.activityXp, p.xp))}</span> + <span style="color:#f5c2e7">work ${fmtN(Math.min(p.activityXp, p.xp))}</span> (work can add at most ${fmtN(workCap)} per level) · pace ×${cfg.pace}${cfg.combatMult !== 1 ? ` · combat ×${cfg.combatMult}` : ''}${cfg.limiter ? '' : ' · <b style="color:#f9e2af">limiter OFF</b>'}</div>`;
     }
-    if (ed) h += `<div class="ff5vst_ctrls"><button class="ff5vst_btn_s" data-act="lvl-set" title="Set your level by hand (start a story at level 70, correct a mistake)">✎ Set level</button><button class="ff5vst_btn_s" data-act="lvl-cfg" title="XP pace, the cap on work XP, party share, LitRPG mode">⚙ Level settings</button><button class="ff5vst_btn_s" data-act="lvl-xp" title="Combat XP multipliers: how much more a stronger foe pays, boss and elite bonuses, how much one fight can pay">⚔ Combat XP</button><button class="ff5vst_btn_s" data-act="lvl-sim" title="Try fights without writing to the chat: see what the dice would do">🧪 Fight simulator</button></div>`;
+    if (ed) {
+        h += '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s" data-act="lvl-set" title="Set your level by hand (start a story at level 70, correct a mistake)">✎ Set level</button><button class="ff5vst_btn_s" data-act="dz-edit" data-k="player" title="Appear weaker or stronger than you are. The real level is never changed.">🎭 Disguise</button><button class="ff5vst_btn_s" data-act="lvl-sim" title="Try fights without writing to the chat: see what the dice would do">🧪 Fight simulator</button></div>';
+        h += '<div class="ff5vst_ctrls"><span class="ff5vst_muted">Settings</span><button class="ff5vst_btn_s" data-act="lvl-cfg" title="XP pace, the cap on work XP, party share, LitRPG mode">⚙ Level</button><button class="ff5vst_btn_s" data-act="lvl-xp" title="Combat XP multipliers: how much more a stronger foe pays, boss and elite bonuses, the per-fight ceiling">⚔ Combat XP</button><button class="ff5vst_btn_s" data-act="lvl-table" title="Your own XP percentages by level difference">📈 XP by level</button><button class="ff5vst_btn_s" data-act="lvl-limits" title="The level-up limiter, kills counted per reply, repeat-kill payouts">🚦 Limits &amp; kills</button><button class="ff5vst_btn_s" data-act="lvl-rates" title="Payout for defeats, escapes, assists, work and quests">💰 Payout rates</button><button class="ff5vst_btn_s" data-act="lvl-skills" title="Skill practice and NPC growth rates">🎓 Skills &amp; growth</button></div>';
+    }
+    if (L.fight) h += `<div class="ff5vst_muted ff5vst_cmeta">⚔ Fight in progress since turn ${L.fight.startTurn}: kills are judged at Lv ${L.fight.level} (the level you had when it began).</div>`;
     h += '</div>';
 
     const party = Object.entries(L.party || {});
     const partyRows = party.map(([k, m]) => {
         const nd = needXp(m.level);
         const awayBtn = `<span class="ff5vst_x" data-act="party-away" data-k="${esc(k)}" title="${m.away ? 'Back in the fight' : 'Away: injured, resting or elsewhere (not in fights, earns no XP)'}">${m.away ? '▶' : '💤'}</span>`;
-        return `<li${m.away ? ' style="opacity:.6"' : ''}><b>${esc(m.name)}</b> Lv ${m.level} <span class="ff5vst_muted">${esc(rankOf(m.level).name)} · ${m.level >= LEVEL_MAX ? 'max' : `${Math.floor((m.xp / nd) * 100)}% XP`}${m.away ? ' · away' : ''}</span>${ed ? `${awayBtn}${editBtn('party-edit', `data-k="${esc(k)}"`)}${delBtn('party-del', `data-k="${esc(k)}"`)}` : ''}</li>`;
+        return `<li${m.away ? ' style="opacity:.6"' : ''}><b>${esc(m.name)}</b> Lv ${m.level} <span class="ff5vst_muted">${esc(rankOf(m.level).name)} · ${m.level >= LEVEL_MAX ? 'max' : `${Math.floor((m.xp / nd) * 100)}% XP`}${m.away ? ' · away' : ''}</span>${dzChip(m)}${ed ? `${awayBtn}${dzBtns(k, m)}${editBtn('party-edit', `data-k="${esc(k)}"`)}${delBtn('party-del', `data-k="${esc(k)}"`)}` : ''}</li>`;
     }).join('');
     h += `<b>Party</b> <span class="ff5vst_muted">(allies fight beside you and level up too)</span>${partyRows ? `<ul class="ff5vst_list">${partyRows}</ul>` : NONE}`;
     if (ed) h += '<div class="ff5vst_ctrls"><button class="ff5vst_btn_s ff5vst_add" data-act="party-add" title="Add an ally to your party with a level">＋ Add party member</button></div>';
@@ -3568,7 +4352,7 @@ export function levelsBody(s, ed) {
     const cx = s.levelCodex || {};
     const rows = foes.map(([k, f]) => {
         const viaRule = f.manual && !!codexFor(cx, f.name, f.named)?.word;
-        return `<li><b>${esc(f.name)}</b> Lv ${f.level} <span class="ff5vst_muted">${esc(rankOf(f.level).name)}${f.manual ? (viaRule ? ' · by rule' : ' ✎') : ''}${f.unseen ? ' · not met yet' : ''}${f.defeated ? ' · defeated' : ''}${f.grown ? ` · grew +${f.grown}` : ''}${live.has(f) ? ` · fighting ×${f.live}` : ''} · ${esc(powerWord(p.level, f.level))}</span>${ed ? `${editBtn('foe-edit', `data-k="${esc(k)}"`)}${f.manual && !viaRule ? delBtn('foe-del', `data-k="${esc(k)}"`) : ''}` : ''}</li>`;
+        return `<li><b>${esc(f.name)}</b> Lv ${f.level} <span class="ff5vst_muted">${esc(rankOf(f.level).name)}${f.manual ? (viaRule ? ' · by rule' : ' ✎') : ''}${f.unseen ? ' · not met yet' : ''}${f.defeated ? ' · defeated' : ''}${f.grown ? ` · grew +${f.grown}` : ''}${live.has(f) ? ` · fighting ×${f.live}` : ''} · ${esc(powerWord(p.level, f.level))}</span>${dzChip(f)}${ed ? `${dzBtns(k, f)}${editBtn('foe-edit', `data-k="${esc(k)}"`)}${f.manual && !viaRule ? delBtn('foe-del', `data-k="${esc(k)}"`) : ''}` : ''}</li>`;
     }).join('');
     h += `<b>Foes &amp; NPC levels</b>${rows ? `<ul class="ff5vst_list">${rows}</ul>` : NONE}`;
     const odds = sideOdds(s);
@@ -3591,6 +4375,7 @@ export function levelsBody(s, ed) {
 }
 
 const editText = (e) => {
+    if (e.op === 'wound') return `${e.name || 'you'} → ${WOUND_NAMES[clamp(parseInt(e.step, 10) || 0, 0, WOUND_MAX)]}`;
     if (e.target && e.target !== 'player') {
         if (e.op === 'leave') return `${e.name} leaves the party`;
         if (e.op === 'away') return `${e.name} goes away`;
@@ -3702,16 +4487,18 @@ function dialogLevelSettings() {
     const PACES = [[0.5, '×0.5 slow'], [1, '×1 normal'], [2, '×2 fast'], [4, '×4 very fast']].map(([value, label]) => ({ value, label }));
     openForm({
         title: 'Level settings (this chat)',
-        intro: 'Pace multiplies all XP. Work (labor, crafting, training) fills the SAME XP bar as fighting, but can only supply this share of one level. Quests give no XP by themselves. Saving here makes this chat ignore the global defaults for these settings. Combat multipliers are under ⚔ Combat XP.',
+        intro: 'Pace multiplies all XP. Work (labor, crafting, training) fills the SAME XP bar as fighting, but can only supply this share of one level. Quest completion pays XP only if you set a rate (💰 Payout rates). Saving here makes this chat ignore the global defaults for these settings. Combat multipliers are under ⚔ Combat XP.',
         fields: [
-            { id: 'pace', label: 'XP pace', type: 'select', options: PACES, value: PACES.some((o) => o.value === cfg.pace) ? cfg.pace : 1 },
+            { id: 'pace', label: 'XP pace', type: 'select', options: PACES.some((o) => o.value === cfg.pace) ? PACES : [...PACES, { value: cfg.pace, label: `×${cfg.pace} (custom)` }], value: cfg.pace },
             { id: 'cap', label: 'Most of one level that work can supply (%)', type: 'number', required: true, min: 0, max: 20, value: Math.round(cfg.activityCap * 100), hint: 'Default 5. At 0, only fighting gives XP.' },
             { id: 'share', label: 'Party XP share (%)', type: 'number', required: true, min: 0, max: 100, value: Math.round(cfg.partyShare * 100), hint: 'What an ally earns, as a share of the same fight at their own level. Default 60. At 0, allies do not level.' },
             { id: 'dom', label: 'The level gap also affects', type: 'select', options: [{ value: 'combat', label: 'combat checks only' }, { value: 'wide', label: 'combat, stealth and physical checks' }], value: cfg.levelDomains, hint: 'Wide: sneaking past or grappling a much stronger foe gets harder and a much weaker one easier (−3 to +4, never automatic, no allies or crowding).' },
             { id: 'lit', label: 'LitRPG mode', type: 'select', options: [{ value: 'off', label: 'off: the narrator never states levels or XP' }, { value: 'on', label: 'on: the narrator may mention levels and XP' }], value: cfg.numbersInProse ? 'on' : 'off', hint: 'Dice, targets and rolls are never shown either way.' },
+            { id: 'wounds', label: 'Wounds', type: 'select', options: [{ value: 'on', label: 'on: fights leave Hurt / Wounded / Critical / Down' }, { value: 'off', label: 'off: no injury tracking' }], value: cfg.wounds ? 'on' : 'off', hint: 'A lost combat check hurts you or your ally, a won one hurts the foe (named foes only). Wounded and worse cost a roll penalty in combat and physical checks.' },
+            { id: 'heal', label: 'Quiet replies per healed step', type: 'number', required: true, min: 1, max: 200, value: cfg.woundHeal, hint: 'Out of a fight, each hurt character eases one step after this many replies. Treatment shown in the story heals one step at once.' },
         ],
         onSubmit: (v) => {
-            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), pace: Number(v.pace) || 1, activityCap: clamp(v.cap, 0, 20) / 100, partyShare: clamp(v.share, 0, 100) / 100, numbersInProse: v.lit === 'on', levelDomains: v.dom === 'wide' ? 'wide' : 'combat' }; });
+            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), pace: Number(v.pace) || 1, activityCap: clamp(v.cap, 0, 20) / 100, partyShare: clamp(v.share, 0, 100) / 100, numbersInProse: v.lit === 'on', levelDomains: v.dom === 'wide' ? 'wide' : 'combat', wounds: v.wounds !== 'off', woundHeal: clamp(v.heal, 1, 200) }; });
         },
     });
 }
@@ -3721,7 +4508,10 @@ function dialogCombatXp() {
     const st = getState();
     const cfg = levelCfg(st);
     const P = st.levels.player.level;
-    const pick = (pairs, cur, def) => (pairs.some(([v]) => Math.abs(v - cur) < 1e-9) ? cur : def);
+    // a stored value that is not one of the shortcut options is kept, and shown as a custom choice (saving never silently resets it)
+    const withCur = (pairs, cur, fmt) => (pairs.some(([v]) => Math.abs(v - cur) < 1e-9) ? pairs : [...pairs, [cur, `${fmt(cur)} (custom)`]].sort((a, c) => a[0] - c[0]));
+    const fx = (x) => `×${x}`;
+    const fp = (x) => `${Math.round(x * 100)}%`;
     const opts = (pairs) => pairs.map(([value, label]) => ({ value, label }));
     const COMBAT = [[0.5, '×0.5'], [1, '×1 (normal)'], [1.5, '×1.5'], [2, '×2'], [3, '×3'], [5, '×5']];
     const POWER = [[0, 'flat: a stronger foe pays no extra'], [0.8, 'gentle'], [1.2, 'normal (default)'], [1.6, 'steep'], [2, 'very steep']];
@@ -3733,26 +4523,26 @@ function dialogCombatXp() {
     const PRESETS = [{ value: 'custom', label: 'custom: use the choices below' }, ...Object.entries(LEVEL_PRESETS).map(([value, p]) => ({ value, label: p.label }))];
     const effective = (v) => {
         const p = v.preset && v.preset !== 'custom' ? LEVEL_PRESETS[v.preset] : null;
-        return { ...cfg, combatMult: Number(p?.combatMult ?? v.cm), gapPower: Number(p?.gapPower ?? v.gp), gapMax: Number(p?.gapMax ?? v.gm), encounterCap: Number(p?.encounterCap ?? v.cap) };
+        return { ...cfg, combatMult: Number(p?.combatMult ?? v.cm), gapPower: Number(p?.gapPower ?? v.gp), gapMax: Number(p?.gapMax ?? v.gm), encounterCap: Number(p?.encounterCap ?? v.cap), limiter: p && 'limiter' in p ? p.limiter : cfg.limiter };
     };
     openForm({
         title: '⚔ Combat XP',
         intro: 'How much a fight pays. A foe <b>stronger</b> than you pays more the bigger the gap (up to the maximum you pick); a foe <b>weaker</b> than you always pays less, and a trivial one nothing, so farming weak foes is never the best XP. Allies use the same settings at their own level. The table shows what ONE standard kill pays you at your level.',
         fields: [
             { id: 'preset', label: 'Preset', type: 'select', options: PRESETS, value: 'custom', hint: 'A preset replaces every choice below (and the work cap) when you save.' },
-            { id: 'cm', label: 'Combat XP multiplier', type: 'select', options: opts(COMBAT), value: pick(COMBAT, cfg.combatMult, 1), hint: 'Multiplies combat XP only. Pace (Level settings) multiplies everything.' },
-            { id: 'gp', label: 'Stronger-foe bonus: how steeply it grows with the gap', type: 'select', options: opts(POWER), value: pick(POWER, cfg.gapPower, 1.2) },
-            { id: 'gm', label: 'Stronger-foe bonus: maximum', type: 'select', options: opts(MAXB), value: pick(MAXB, cfg.gapMax, 10) },
-            { id: 'cap', label: 'Most one fight can pay', type: 'select', options: opts(CAP), value: pick(CAP, cfg.encounterCap, 0.75), hint: 'The ceiling that stops a single fight from skipping levels. At most one level-up happens per turn whatever you pick.' },
-            { id: 'mn', label: 'Minion payout', type: 'select', options: opts(MINION), value: pick(MINION, cfg.roleMult.minion, 0.25) },
-            { id: 'el', label: 'Elite payout', type: 'select', options: opts(ELITE), value: pick(ELITE, cfg.roleMult.elite, 2.5) },
-            { id: 'bs', label: 'Boss payout', type: 'select', options: opts(BOSS), value: pick(BOSS, cfg.roleMult.boss, 5) },
+            { id: 'cm', label: 'Combat XP multiplier', type: 'select', options: opts(withCur(COMBAT, cfg.combatMult, fx)), value: cfg.combatMult, hint: 'Multiplies combat XP only. Pace (Level settings) multiplies everything.' },
+            { id: 'gp', label: 'Stronger-foe bonus: how steeply it grows with the gap', type: 'select', options: opts(withCur(POWER, cfg.gapPower, String)), value: cfg.gapPower },
+            { id: 'gm', label: 'Stronger-foe bonus: maximum', type: 'select', options: opts(withCur(MAXB, cfg.gapMax, fx)), value: cfg.gapMax },
+            { id: 'cap', label: 'Most one fight can pay', type: 'select', options: opts(withCur(CAP, cfg.encounterCap, fp)), value: cfg.encounterCap, hint: 'The ceiling that stops a single fight from skipping levels. At most one level-up happens per turn whatever you pick.' },
+            { id: 'mn', label: 'Minion payout', type: 'select', options: opts(withCur(MINION, cfg.roleMult.minion, fx)), value: cfg.roleMult.minion },
+            { id: 'el', label: 'Elite payout', type: 'select', options: opts(withCur(ELITE, cfg.roleMult.elite, fx)), value: cfg.roleMult.elite },
+            { id: 'bs', label: 'Boss payout', type: 'select', options: opts(withCur(BOSS, cfg.roleMult.boss, fx)), value: cfg.roleMult.boss },
         ],
         submit: 'Save',
         live: (v) => {
             const e = effective(v);
-            const rows = payoutCurve(P, e).map((r) => `<div class="ff5vst_line">Foe Lv ${r.foeLevel} <span class="ff5vst_muted">(${r.foeLevel < P ? 'weaker' : r.foeLevel === P ? 'equal' : `${(r.foeLevel / P).toFixed(1)}× you`})</span>: ×${r.gap.toFixed(2)} → <b>${fmtN(r.xp)} XP</b> <span class="ff5vst_muted">(${(r.share * 100).toFixed(0)}% of a level${r.capped ? ', at the cap' : ''})</span></div>`).join('');
-            return `<b>One standard kill, you at Lv ${P}</b>${rows}`;
+            const rows = payoutCurve(P, e).map((r) => `<div class="ff5vst_line">Foe Lv ${r.foeLevel} <span class="ff5vst_muted">(${r.foeLevel < P ? 'weaker' : r.foeLevel === P ? 'equal' : `${(r.foeLevel / P).toFixed(1)}× you`})</span>: ×${r.gap.toFixed(2)} → <b>${fmtN(r.xp)} XP</b> <span class="ff5vst_muted">(${(r.share * 100).toFixed(0)}% of a level${r.capped ? `, held back from ${fmtN(r.nominal)} by the ceiling` : ''})</span></div>`).join('');
+            return `${e.xpMode === 'table' ? '<div class="ff5vst_muted">Your own XP table is in use (📈 XP by level): steepness and maximum are not used.</div>' : ''}<b>One standard kill, you at Lv ${P}</b>${rows}${e.limiter ? '' : '<div class="ff5vst_muted">The limiter is OFF: no ceiling.</div>'}`;
         },
         onSubmit: (v) => {
             saveMutation((s) => {
@@ -3761,6 +4551,157 @@ function dialogCombatXp() {
                     ? Object.fromEntries(Object.entries(p).filter(([k]) => k !== 'label'))
                     : { combatMult: Number(v.cm), gapPower: Number(v.gp), gapMax: Number(v.gm), encounterCap: Number(v.cap), minionMult: Number(v.mn), eliteMult: Number(v.el), bossMult: Number(v.bs) };
                 s.settings.levels = { ...(s.settings.levels || {}), ...next };
+            });
+        },
+    });
+}
+
+/** XP by level difference: your own percentages. */
+function dialogXpTable() {
+    const st = getState();
+    const cfg = levelCfg(st);
+    const P = st.levels.player.level;
+    const fields = [{ id: 'mode', label: 'How XP depends on the level difference', type: 'select', options: [{ value: 'curve', label: 'the curve (steepness and maximum from ⚔ Combat XP)' }, { value: 'table', label: 'my own table (the rows below)' }, { value: 'reset', label: 'reset my table and go back to the curve' }], value: cfg.xpMode, hint: 'Each row is a percentage of what a foe of your level pays (100 = the same). Between rows the payout is smoothed. Any value is allowed; the preview warns when a choice makes farming weak foes worthwhile.' }];
+    XP_ANCHORS.forEach((r, i) => fields.push({ id: `r${i}`, label: `${r === 1 ? 'a foe of your level' : `a foe ${r}× your level`} (≈ Lv ${Math.max(1, Math.round(r * (P + 5) - 5))} for you): %`, type: 'number', required: true, min: 0, max: 100000, value: Math.round(cfg.xpTable[i] * 100) }));
+    openForm({
+        title: '📈 XP by level difference',
+        intro: 'What one kill pays depends on how strong the foe is compared with you. The default is a curve; here you can set your own percentage for each step instead. The ceilings from 🚦 Limits &amp; kills still apply while the limiter is on, and the preview shows both numbers.',
+        fields,
+        submit: 'Save',
+        live: (v) => {
+            const vals = XP_ANCHORS.map((_, i) => v[`r${i}`]);
+            if (!vals.every((n) => Number.isInteger(n) && n >= 0)) return '';
+            const e = { ...cfg, xpMode: v.mode === 'table' ? 'table' : 'curve', xpTable: vals.map((n) => n / 100) };
+            const rows = payoutCurve(P, e).map((r) => `<div class="ff5vst_line">Foe Lv ${r.foeLevel} <span class="ff5vst_muted">(${r.foeLevel < P ? 'weaker' : r.foeLevel === P ? 'equal' : `${(r.foeLevel / P).toFixed(1)}× you`})</span>: ×${r.gap.toFixed(2)} → <b>${fmtN(r.xp)} XP</b> <span class="ff5vst_muted">(${(r.share * 100).toFixed(0)}% of a level${r.capped ? `, held back from ${fmtN(r.nominal)} by the ceiling` : ''})</span></div>`).join('');
+            const warn = v.mode === 'table' ? tableWarnings(vals).map((w) => `<div style="color:#f9e2af">⚠ ${esc(w)}</div>`).join('') : '';
+            return `<b>One standard kill, you at Lv ${P}${v.mode === 'table' ? '' : ' (the curve; the table is not used)'}</b>${rows}${warn}`;
+        },
+        onSubmit: (v) => {
+            const table = XP_ANCHORS.map((_, i) => v[`r${i}`]);
+            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), xpMode: v.mode === 'table' ? 'table' : 'curve', xpTable: v.mode === 'reset' ? null : table }; });
+        },
+    });
+}
+
+/** The level-up limiter, kills counted per reply, repeat-kill payouts. */
+function dialogLimits() {
+    const st = getState();
+    const cfg = levelCfg(st);
+    const onOff = (a, c) => [{ value: 'on', label: a }, { value: 'off', label: c }];
+    const fields = [
+        { id: 'lim', label: 'Level-up limiter', type: 'select', options: onOff('on: one level-up per reply, with ceilings (default)', 'off: no limit, a kill can give several levels'), value: cfg.limiter ? 'on' : 'off' },
+        { id: 'turn', label: 'Most one reply can pay, % of a level (0 = the per-fight ceiling + 10%)', type: 'number', required: true, min: 0, max: 100000, value: Math.round(Number(st.settings.levels?.turnCapPct) || 0), hint: 'Only used while the limiter is on. The per-fight ceiling is in ⚔ Combat XP.' },
+        { id: 'kills', label: 'Kills counted per reply (1–500)', type: 'number', required: true, min: 1, max: 500, value: cfg.maxKills, hint: 'Foes beyond this in one reply are not counted; the status line says how many were dropped.' },
+        { id: 'dif', label: 'Repeat-kill payouts inside one fight', type: 'select', options: onOff('apply (the table below)', 'off: every kill in the same fight pays in full'), value: cfg.decayInFight ? 'on' : 'off', hint: 'Kills of an earlier fight still count against you, so farming across fights is not opened.' },
+        { id: 'win', label: 'Turns a kill is remembered (1–200)', type: 'number', required: true, min: 1, max: 200, value: cfg.decayWindow },
+    ];
+    for (let i = 0; i < 6; i++) fields.push({ id: `d${i}`, label: `Kill ${i + 1}${i === 5 ? ' and later' : ''} of the same kind pays (%)`, type: 'number', required: true, min: 0, max: 1000, value: Math.round(cfg.decay[i] * 100) });
+    openForm({
+        title: '🚦 Limits & kills',
+        intro: 'The limiter is a safety net, because XP comes from a count the AI reports. <b>On</b> (default): at most one level-up per reply, and a fight or a reply pays only up to the ceilings. <b>Off</b>: no limit at all, so one reply can give many levels (a mass battle, a huge boss). A made-up "a hundred goblins" would then be paid in full, so switch it off on purpose and watch the first replies. Levels never go down by themselves; only <i>Set level</i> lowers one.',
+        fields,
+        submit: 'Save',
+        live: (v) => {
+            const ok = [v.kills, v.win, v.turn, ...[0, 1, 2, 3, 4, 5].map((i) => v[`d${i}`])].every((n) => Number.isInteger(n));
+            if (!ok) return '';
+            const c2 = { ...cfg, maxKills: clamp(v.kills, 1, 500), decayInFight: v.dif === 'on', decay: [0, 1, 2, 3, 4, 5].map((i) => clamp(v[`d${i}`], 0, 1000) / 100) };
+            const line = [1, 3, 6, 25, 100].map((n) => `${n} → <b>${killUnits(n, c2).toFixed(2).replace(/\.?0+$/, '')}</b>`).join(' · ');
+            return `<b>Foes of one kind in a reply → equal-level kills paid</b><div class="ff5vst_line">${line}</div><div class="ff5vst_muted">${v.lim === 'on' ? 'The ceilings still cap one fight and one reply.' : 'The limiter is OFF: nothing caps the total.'}</div>`;
+        },
+        onSubmit: (v) => {
+            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), limiter: v.lim === 'on', turnCapPct: v.turn, maxKills: v.kills, decayInFight: v.dif === 'on', decayWindow: v.win, decay: [0, 1, 2, 3, 4, 5].map((i) => v[`d${i}`]) }; });
+        },
+    });
+}
+
+/** Payout for outcomes, participation, work and quests. */
+function dialogRates() {
+    const st = getState();
+    const cfg = levelCfg(st);
+    const P = st.levels.player.level;
+    const num = (id, label, min, max, value, hint) => ({ id, label, type: 'number', required: true, min, max, value, ...(hint ? { hint } : {}) });
+    openForm({
+        title: '💰 Payout rates',
+        intro: 'Percentages of what a standard kill pays (or of a level, for work and quests). Defaults: defeat 100, escape 15, you fought 100, you helped 50, you only watched 0.',
+        fields: [
+            num('def', 'A defeat pays (%)', 0, 10000, Math.round(cfg.outcomeMult.defeated * 100)),
+            num('esc', 'Escaping pays (%)', 0, 10000, Math.round(cfg.outcomeMult.escaped * 100)),
+            num('main', 'You fought it yourself (%)', 0, 10000, Math.round(cfg.partMult.main * 100)),
+            num('asst', 'Your allies did most of the work (%)', 0, 10000, Math.round(cfg.partMult.assist * 100)),
+            num('by', 'You only watched (%)', 0, 10000, Math.round(cfg.partMult.bystander * 100)),
+            num('wu', 'One work activity pays (‰ of a level)', 0, 1000, Math.round(cfg.activityUnit * 1000), 'Default 5 = 0.5% of a level. Work is also limited by its cap per level (⚙ Level).'),
+            num('apt', 'Work activities counted per reply (0–50)', 0, 50, cfg.activitiesPerTurn),
+            num('qm', 'Completing a MAIN quest pays (% of a level)', 0, 10000, Math.round(cfg.questMain * 100), 'Default 0: quests pay nothing. A quest pays once, and only if it was already active in an earlier reply.'),
+            num('qs', 'Completing a SIDE quest pays (% of a level)', 0, 10000, Math.round(cfg.questSide * 100)),
+        ],
+        submit: 'Save',
+        live: (v) => {
+            if (![v.def, v.esc, v.main, v.asst, v.by, v.wu, v.qm, v.qs].every((n) => Number.isInteger(n))) return '';
+            const one = baseXp(P);
+            const need = needXp(P);
+            return `<b>At your Lv ${P}</b><div class="ff5vst_line">an equal-level kill you fought: <b>${fmtN(one * v.def / 100 * v.main / 100)}</b> XP · escaping: ${fmtN(one * v.esc / 100 * v.main / 100)} · helped: ${fmtN(one * v.def / 100 * v.asst / 100)}</div><div class="ff5vst_line">one work activity: ${fmtN(need * v.wu / 1000)} · main quest: ${fmtN(need * v.qm / 100)} · side quest: ${fmtN(need * v.qs / 100)}</div>`;
+        },
+        onSubmit: (v) => {
+            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), defeatedPct: v.def, escapedPct: v.esc, mainPct: v.main, assistPct: v.asst, bystanderPct: v.by, activityUnitPct: v.wu / 10, activitiesPerTurn: v.apt, questMainPct: v.qm, questSidePct: v.qs }; });
+        },
+    });
+}
+
+/** Skill practice and NPC growth. */
+function dialogSkillGrowth() {
+    const st = getState();
+    const cfg = levelCfg(st);
+    const num = (id, label, min, max, value, hint) => ({ id, label, type: 'number', required: true, min, max, value, ...(hint ? { hint } : {}) });
+    openForm({
+        title: '🎓 Skills & growth',
+        intro: 'How fast skills improve with use, and how fast named foes grow. A skill is trained only by successful, used rolls of yours in its own domain.',
+        fields: [
+            num('sp', 'Practice per success', 0, 20, cfg.skillPts),
+            num('sc', 'Practice per critical success', 0, 20, cfg.skillCritPts),
+            num('st', 'Most practice per skill per reply', 0, 100, cfg.skillTurnCap),
+            num('sn', 'Practice needed per rank (× the rank)', 1, 100, cfg.skillNeedMult, 'Default 4: rank 1 to 2 needs 4, rank 2 to 3 needs 8, and so on.'),
+            num('sd', 'Task difficulty that stops teaching (base + rank)', 0, 15, cfg.skillDcBase, 'Default 3: a task must be at least 3 + the rank hard. Moderate (8) then trains up to rank 5; hard (13) up to rank 10.'),
+            num('gt', 'Foe growth by training (% of its level)', 0, 1000, Math.round(cfg.grow.training * 100)),
+            num('gb', 'Foe growth by a hard fight (%)', 0, 1000, Math.round(cfg.grow.battle * 100)),
+            num('gp', 'Foe growth by a power-up (%)', 0, 1000, Math.round(cfg.grow.power_up * 100)),
+            num('gc', 'Turns between two growth events of one foe', 0, 500, cfg.growCooldown),
+            num('gm', 'A foe may grow up to this % of the level it was first met at', 100, 10000, Math.round(cfg.growMaxRatio * 100)),
+        ],
+        submit: 'Save',
+        live: (v) => {
+            if (![v.sn, v.sd, v.gm].every((n) => Number.isInteger(n))) return '';
+            const top = clamp(8 - v.sd, 0, SKILL_RANK_MAX);
+            return `<div class="ff5vst_line">Rank 1 → 2 needs <b>${skillNeed(1, v.sn)}</b> practice, rank 5 → 6 needs <b>${skillNeed(5, v.sn)}</b>. A moderate task trains up to rank <b>${top}</b>.</div>`;
+        },
+        onSubmit: (v) => {
+            saveMutation((s) => { s.settings.levels = { ...(s.settings.levels || {}), skillPts: v.sp, skillCritPts: v.sc, skillTurnCap: v.st, skillNeedMult: v.sn, skillDcBase: v.sd, growTrainingPct: v.gt, growBattlePct: v.gb, growPowerUpPct: v.gp, growCooldown: v.gc, growMaxPct: v.gm }; });
+        },
+    });
+}
+
+/** The impostor: appear weaker or stronger than you are. The real level is never changed. */
+function dialogDisguise(key) {
+    const st = getState();
+    const rec = key === 'player' ? st.levels.player : (st.levels.party[key] || st.levels.foes[key]);
+    if (!rec) return;
+    const who = key === 'player' ? 'You' : rec.name;
+    const cur = st.levelDisguise?.[key] || null;
+    openForm({
+        title: `🎭 Disguise: ${who}`,
+        intro: `The real level (Lv ${rec.level}) is never changed: dice, XP and automatic wins always use it. This changes only what the narrator and the other characters are told. <b>The narrator knows the truth</b> (default): it is marked SECRET and the narrator plays the cover. <b>Only the apparent level</b>: the narrator cannot leak what it does not know, but it cannot plan the reveal either, and the dice results still show the real strength.`,
+        fields: [
+            { id: 'level', label: 'Apparent level (1–999)', type: 'number', required: true, min: LEVEL_MIN, max: LEVEL_MAX, value: cur?.level ?? 1 },
+            { id: 'label', label: 'Cover (optional)', type: 'text', maxlength: 60, value: cur?.label ?? '', placeholder: 'a farmer, a retired clerk, a street urchin' },
+            { id: 'mode', label: 'The narrator', type: 'select', options: [{ value: 'secret', label: 'knows the truth (marked SECRET) and plays the cover' }, { value: 'hide', label: 'is told only the apparent level' }], value: cur?.hide ? 'hide' : 'secret' },
+        ],
+        submit: cur ? 'Save' : 'Disguise',
+        live: (v) => (Number.isInteger(v.level) && v.level >= LEVEL_MIN && v.level <= LEVEL_MAX
+            ? `<b>Others perceive: Lv ${v.level} · ${esc(rankOf(v.level).name)}${str(v.label) ? `, ${esc(str(v.label))}` : ''}</b><div class="ff5vst_muted">${v.mode === 'hide' ? 'The narrator will see only this.' : `The narrator will see the true Lv ${rec.level} too, marked SECRET.`}${v.level === rec.level && !str(v.label) ? ' (The same as the real level and no cover: this removes the disguise.)' : ''}</div>` : ''),
+        onSubmit: (v) => {
+            saveMutation((s) => {
+                if (v.level === rec.level && !str(v.label)) delete s.levelDisguise[key];
+                else s.levelDisguise[key] = { level: v.level, label: str(v.label).slice(0, 60), hide: v.mode === 'hide' };
+                syncDisguise(s, s.levelDisguise);
             });
         },
     });
@@ -3813,6 +4754,7 @@ function bindPanelActions() {
     document.getElementById('ff5vst_panel').addEventListener('toggle', (e) => {
         const d = e.target;
         if (d?.classList?.contains('ff5vst_sec')) { const id = d.dataset.sec; if (d.open) closedSecs.delete(id); else closedSecs.add(id); }
+        else if (d?.classList?.contains('ff5vst_keep')) uiOpen.set(d.dataset.keep, d.open);
     }, true);
 
     $('#ff5vst_panel').on('change', 'input[data-mod]', function () {
@@ -3858,7 +4800,7 @@ function bindPanelActions() {
             case 'bond-set': dialogBond(k); break;
             case 'bond-clear': saveMutation((s) => { s.bonds[k].grudge = 0; hist(s.bonds[k], s.turn, 'manual', 'grudge cleared'); }); break;
             case 'bond-lock': saveMutation((s) => { s.bonds[k].locked = !s.bonds[k].locked; }); break;
-            case 'bond-del': if (confirm('Remove this NPC bond entry?')) saveMutation((s) => { delete s.bonds[k]; }); break;
+            case 'bond-del': removeNpcAsked(k); break;
             case 'inv-add': dialogInv(t); break;
             case 'inv-edit': dialogInv(t, i); break;
             case 'inv-del-items': case 'inv-del-titles': case 'inv-del-skills': case 'inv-del-status':
@@ -3870,6 +4812,37 @@ function bindPanelActions() {
             case 'agenda-del': saveMutation((s) => { delete s.agendas[k]; }); break;
             case 'loc-del': saveMutation((s) => { delete s.npcLocations[k]; }); break;
             case 'faction-del': saveMutation((s) => { delete s.factions[k]; }); break;
+            case 'npc-remove': removeNpcAsked(k); break;
+            case 'npc-unignore': saveMutation((s) => { delete s.ignored[k]; }); break;
+            case 'npc-merge': case 'npc-merge-ask': {
+                const names = knownNames(getState());
+                const from = names.get(String(k).split('|')[0]);
+                let to = names.get(String(k).split('|')[1] ?? '');
+                if (act === 'npc-merge-ask') {
+                    const v = prompt(`Merge "${from}" into which character? (type the exact name)`);
+                    if (!v) return;
+                    to = [...names.values()].find((n) => n.toLowerCase() === v.trim().toLowerCase());
+                }
+                if (!from || !to || from === to) { toastr?.warning('Pick two different tracked characters (exact names).'); return; }
+                if (typeof confirm === 'function' && !confirm(`Merge "${from}" into "${to}"?\n\nEverything recorded about ${from} moves to ${to}, and later reports under the name "${from}" will count for ${to}.`)) return;
+                saveMutation((s) => { mergeNpc(s, from, to); });
+                const reg = regGet();
+                if (regResolveName(reg, from) && regResolveName(reg, to)) { regMergeEntity(reg, from, to); regSave(reg); regInject(); }
+                toastr?.success(`Merged ${from} into ${to}.`);
+                break;
+            }
+            case 'cast-open': case 'cast-close': castRows(getState()).forEach((r) => uiOpen.set(`cast:${r.key}`, act === 'cast-open')); renderPanel(); break;
+            case 'thread-clear': saveMutation((s) => { s.threads = s.threads.filter((x) => x.status === 'open'); }); break;
+            case 'thread-done': saveMutation((s) => { const th = s.threads.find((x) => x.id === k && x.status === 'open'); if (th) { th.status = 'resolved'; th.resolvedTurn = s.turn; } }); break;
+            case 'thread-del': saveMutation((s) => { s.threads = s.threads.filter((x) => x.id !== k); }); break;
+            case 'thread-add': {
+                const v = prompt(`npc | kind (${THREAD_KINDS.join(' / ')}) | what`);
+                if (!v) return;
+                const [npc, kind, what] = v.split('|').map((x) => x.trim());
+                if (!npc || !what) { toastr?.warning('Needs a name and a text: npc | kind | what'); return; }
+                saveMutation((s) => { s.threads.push({ id: `t${++s.threadSeq}`, npc, kind: THREAD_KINDS.includes(kind) ? kind : 'promise', text: clipWords(what, THREAD_WORDS), status: 'open', turn: s.turn }); });
+                break;
+            }
             case 'quest-del': saveMutation((s) => { s.quests.splice(i, 1); }); break;
             case 'loc-set': dialogLocation(); break;
             case 'loc-edit': dialogLocation(k); break;
@@ -3878,7 +4851,23 @@ function bindPanelActions() {
             case 'lvl-cfg': dialogLevelSettings(); break;
             case 'lvl-sim': dialogSim(); break;
             case 'lvl-xp': dialogCombatXp(); break;
+            case 'lvl-table': dialogXpTable(); break;
+            case 'lvl-limits': dialogLimits(); break;
+            case 'lvl-rates': dialogRates(); break;
+            case 'lvl-skills': dialogSkillGrowth(); break;
+            case 'dz-edit': dialogDisguise(String(k)); break;
+            case 'dz-reveal': saveMutation((s) => { delete s.levelDisguise[String(k)]; syncDisguise(s, s.levelDisguise); }); break;
             case 'party-add': dialogParty(); break;
+            case 'wound-dec': case 'wound-inc': saveMutation((s) => {
+                const at = String(k).indexOf(':');
+                const [kind, key] = [String(k).slice(0, at), String(k).slice(at + 1)];
+                const rec = kind === 'player' ? s.levels.player : kind === 'ally' ? s.levels.party[key] : s.levels.foes[key];
+                if (!rec) return;
+                const id = `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`;
+                const e = { id, atTurn: s.turn, target: kind, key, op: 'wound', name: kind === 'player' ? 'you' : rec.name, step: clamp(woundOf(rec) + (act === 'wound-inc' ? 1 : -1), 0, WOUND_MAX) };
+                s.levelEdits[id] = e;
+                applyLevelEdit(s, e, s.turn);
+            }); break;
             case 'party-away': saveMutation((s) => { const m = s.levels.party[String(k)]; if (!m) return; const id = `e${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`; const e = { id, atTurn: s.turn, target: String(k), op: m.away ? 'back' : 'away', name: m.name }; s.levelEdits[id] = e; applyLevelEdit(s, e, s.turn); }); break;
             case 'rule-edit': dialogFoe(null, String(k)); break;
             case 'rule-del': saveMutation((s) => { delete s.levelCodex[String(k)]; syncCodex(s, s.levelCodex); }); break;
@@ -3899,7 +4888,7 @@ function bindPanelActions() {
     $('#ff5vst_export').on('click', exportState);
     $('#ff5vst_import').on('click', () => $('#ff5vst_file').trigger('click'));
     $('#ff5vst_file').on('change', importState);
-    $('#ff5vst_reset').on('click', () => { if (confirm('Reset all tracked state for this chat?')) { const st = getState(); putState({ ...emptyState(st.settings), ...keepStores(st, 'snapshots', 'levelEdits', 'levelCodex') }); inject(); renderPanel(); decorateAll(); } });
+    $('#ff5vst_reset').on('click', () => { if (confirm('Reset all tracked state for this chat?')) { const st = getState(); putState({ ...emptyState(st.settings), ...keepStores(st, 'snapshots', 'levelEdits', 'levelCodex', 'levelDisguise') }); inject(); renderPanel(); decorateAll(); } });
 
     // per-message "Run extractor" buttons live in the chat, not the panel
     $(document).on('click', '.ff5vst_retry', function (e) {
@@ -3910,7 +4899,7 @@ function bindPanelActions() {
 
 /** The object an export file holds: the tracker state without the per-message stores, plus the user's level edits and fixed NPC levels. */
 export function buildExport(full) {
-    return { ...core(full), levelEdits: jclone(full.levelEdits || {}), levelCodex: jclone(full.levelCodex || {}) };
+    return { ...core(full), levelEdits: jclone(full.levelEdits || {}), levelCodex: jclone(full.levelCodex || {}), levelDisguise: jclone(full.levelDisguise || {}), aliases: jclone(full.aliases || {}), ignored: jclone(full.ignored || {}) };
 }
 
 /**
@@ -3923,6 +4912,10 @@ export function readImport(obj) {
     const next = fillDefaults(Object.assign(emptyState(), obj, Object.fromEntries(STORES.map((k) => [k, {}])), { lastProcessedMesId: null, version: STATE_VERSION }));
     next.levelEdits = isObj(obj.levelEdits) ? obj.levelEdits : {};
     next.levelCodex = isObj(obj.levelCodex) ? obj.levelCodex : {};
+    next.levelDisguise = isObj(obj.levelDisguise) ? obj.levelDisguise : {};
+    next.aliases = isObj(obj.aliases) ? obj.aliases : {};
+    next.ignored = isObj(obj.ignored) ? obj.ignored : {};
+    delete next.registry; // the registry is not part of the state: importState stores it separately
     next.snapshots[-1] = { h: null, s: core(next) };
     return next;
 }
@@ -3930,6 +4923,8 @@ export function readImport(obj) {
 function exportState() {
     const full = getState();
     const st = buildExport(full);
+    const reg = regGet();
+    if (Object.keys(reg.entities).length || reg.relationships.length || String(reg.worldNotes.text || '').trim()) st.registry = reg; // the character registry travels with the state
     const blob = new Blob([JSON.stringify(st, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -3944,7 +4939,9 @@ function importState(e) {
     const r = new FileReader();
     r.onload = () => {
         try {
-            const next = readImport(JSON.parse(String(r.result)));
+            const obj = JSON.parse(String(r.result));
+            const next = readImport(obj);
+            if (isObj(obj.registry) && isObj(obj.registry.entities)) regSave({ ...regEmpty(), ...obj.registry });
             putState(next); inject(); renderPanel(); decorateAll();
             toastr?.success('State imported');
         } catch (err) { toastr?.error('Import failed: ' + err.message); }
@@ -4008,6 +5005,7 @@ function buildPanel() {
         new ResizeObserver(() => { clearTimeout(t); t = setTimeout(() => { if ($('#ff5vst_panel').hasClass('open')) savePanelPos(); }, 400); }).observe(document.getElementById('ff5vst_panel'));
     }
     bindPanelActions();
+    bindRegistryActions();
 }
 
 function injectToolbarButton(attempt = 0) {
@@ -4031,37 +5029,42 @@ function profileOptionsHtml(selected) {
 function buildSettingsUi() {
     if ($('.ff5vst_settings').length) return;
     const cfg = getSettings();
+    const ld = cfg.levelDefaults || {};
+    const general = chk('ff5vst_s_enabled', cfg.enabled, 'Enabled')
+        + chk('ff5vst_s_rolls', cfg.rollsEnabled, 'Dice system (pre-rolled outcomes)', 'A judge call lists the checks the next reply needs (your action + up to 2 NPC actions), JS rolls the dice and the narrator is told the outcomes up front. Off: no extra call, no dice, and every dice-related field is hidden.')
+        + chk('ff5vst_s_msgui', cfg.perMessageUi, 'Per-message state block (collapsed)')
+        + chk('ff5vst_s_strip', cfg.stripStray, 'Remove state blocks the main model writes anyway')
+        + chk('ff5vst_s_wait', cfg.waitBeforeSend, 'Hold the next generation until the extractor commits')
+        + '<button class="menu_button ff5set_open" id="ff5vst_s_open">Open state panel</button>';
+    const extractor = row('Connection profile', `<select id="ff5vst_s_profile" class="text_pole ff5set_ctl">${profileOptionsHtml(cfg.profileId)}</select>`)
+        + '<div class="ff5set_hint">Use a profile with a low-temperature preset and no repetition penalties. "Current connection" inherits your creative sampler settings.</div>'
+        + row('Temperature (profile only)', nin('ff5vst_s_temp', 0, 1.5, cfg.temperature, 0.05))
+        + row('Max response tokens', nin('ff5vst_s_maxtok', 300, 8000, cfg.maxTokens, 100))
+        + row('Retries after a bad answer', nin('ff5vst_s_retries', 0, 3, cfg.retries))
+        + row('Earlier replies as context', nin('ff5vst_s_ctxn', 0, 3, cfg.contextMessages))
+        + row('Timeout (seconds)', nin('ff5vst_s_timeout', 20, 600, cfg.timeoutSec))
+        + chk('ff5vst_s_schema', cfg.useSchema, 'JSON-schema output', 'Current connection only; needs backend support (Basalt supports it). Falls back automatically when the backend rejects it.');
+    const focusRows = row('Ledger lists', `<select id="ff5vst_s_fc_mode" class="text_pole ff5set_ctl"><option value="focus"${focusCfg().mode === 'focus' ? ' selected' : ''}>only NPCs in focus</option><option value="all"${focusCfg().mode === 'all' ? ' selected' : ''}>every NPC</option></select>`, 'In focus = named in the recent messages, in your party, pinned, in the place of the scene, or holding a grudge. The others become one "Other known" line.')
+        + row('Focus window (messages)', nin('ff5vst_s_fc_recent', 1, 50, focusCfg().recent))
+        + row('Notes shown in full', nin('ff5vst_s_fc_notes', 1, 20, focusCfg().notebookFull), 'The newest notes (plus every [R] reminder) stay in full; older ones are shortened to one line.')
+        + row('State budget (tokens, 0 = none)', nin('ff5vst_s_fc_budget', 0, 20000, focusCfg().budget, 100), 'If the state text for the narrator is larger, it is trimmed step by step: older notes, other-known line, locations, agendas. About 4 characters per token.');
+    const prompt = focusRows + row('Injection depth', nin('ff5vst_s_depth', 0, 4, cfg.injectionDepth), 'How deep in the chat the state ledger is inserted (0 = after the last message).')
+        + row('Snapshot limit', nin('ff5vst_s_snap', 5, 500, cfg.snapshotLimit), 'How many per-message snapshots are kept for swipe / edit / delete rollback.');
+    const levels = row('XP pace', sel('ff5vst_s_lv_pace', [[0.5, '×0.5 slow'], [1, '×1 normal'], [2, '×2 fast'], [4, '×4 very fast']], ld.pace))
+        + row('Work XP cap per level (%)', nin('ff5vst_s_lv_cap', 0, 20, Math.round((ld.activityCap ?? 0.05) * 100)))
+        + row('Party XP share (%)', nin('ff5vst_s_lv_share', 0, 100, Math.round((ld.partyShare ?? 0.6) * 100)))
+        + chk('ff5vst_s_lv_lit', ld.numbersInProse, 'LitRPG mode: the narrator may mention levels and XP')
+        + row('Combat XP multiplier', sel('ff5vst_s_lv_cm', [[0.5, '×0.5'], [1, '×1 (normal)'], [1.5, '×1.5'], [2, '×2'], [3, '×3'], [5, '×5']], ld.combatMult ?? 1))
+        + row('Stronger-foe bonus', sel('ff5vst_s_lv_gp', [[0, 'flat'], [0.8, 'gentle'], [1.2, 'normal'], [1.6, 'steep'], [2, 'very steep']], ld.gapPower ?? 1.2))
+        + row('Stronger-foe bonus maximum', sel('ff5vst_s_lv_gm', [2, 3, 5, 10, 20, 50].map((v) => [v, `×${v}`]), ld.gapMax ?? 10));
     const html = `<div class="ff5vst_settings"><div class="inline-drawer">
 <div class="inline-drawer-toggle inline-drawer-header"><b>FF5 Verified State Tracker</b><div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div></div>
 <div class="inline-drawer-content">
-<label><input type="checkbox" id="ff5vst_s_enabled" ${cfg.enabled ? 'checked' : ''}> Enabled</label>
-<label title="A judge call lists the checks the next reply needs (your action + up to 2 NPC actions), JS rolls the dice and the narrator is told the outcomes up front. Off: no extra call, no dice, and every dice-related field is hidden."><input type="checkbox" id="ff5vst_s_rolls" ${cfg.rollsEnabled ? 'checked' : ''}> Dice system (pre-rolled outcomes)</label>
-<label><input type="checkbox" id="ff5vst_s_msgui" ${cfg.perMessageUi ? 'checked' : ''}> Per-message state block (collapsed)</label>
-<label><input type="checkbox" id="ff5vst_s_strip" ${cfg.stripStray ? 'checked' : ''}> Remove state blocks the main model writes anyway</label>
-<label><input type="checkbox" id="ff5vst_s_wait" ${cfg.waitBeforeSend ? 'checked' : ''}> Hold the next generation until the extractor commits</label>
-<hr>
-<b>Extractor (separate call)</b>
-<label>Connection profile <select id="ff5vst_s_profile" class="text_pole">${profileOptionsHtml(cfg.profileId)}</select></label>
-<div class="ff5vst_muted">Tip: use a profile with a low-temperature preset and no repetition penalties. The "current connection" inherits your creative sampler settings.</div>
-<label>Temperature (profile only) <input type="number" id="ff5vst_s_temp" min="0" max="1.5" step="0.05" value="${cfg.temperature}"></label>
-<label>Max response tokens <input type="number" id="ff5vst_s_maxtok" min="300" max="8000" step="100" value="${cfg.maxTokens}"></label>
-<label>Retries after a bad answer <input type="number" id="ff5vst_s_retries" min="0" max="3" value="${cfg.retries}"></label>
-<label>Earlier replies as context <input type="number" id="ff5vst_s_ctxn" min="0" max="3" value="${cfg.contextMessages}"></label>
-<label>Timeout (seconds) <input type="number" id="ff5vst_s_timeout" min="20" max="600" value="${cfg.timeoutSec}"></label>
-<label><input type="checkbox" id="ff5vst_s_schema" ${cfg.useSchema ? 'checked' : ''}> Request strict JSON-schema output (current connection; needs backend support)</label>
-<hr>
-<b>RPG level defaults</b> <span class="ff5vst_muted">(chats that never saved their own level settings)</span>
-<label>XP pace <select id="ff5vst_s_lv_pace" class="text_pole">${[[0.5, '×0.5 slow'], [1, '×1 normal'], [2, '×2 fast'], [4, '×4 very fast']].map(([v, l]) => `<option value="${v}" ${Number(cfg.levelDefaults?.pace) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-<label>Work XP cap per level (%) <input type="number" id="ff5vst_s_lv_cap" min="0" max="20" value="${Math.round((cfg.levelDefaults?.activityCap ?? 0.05) * 100)}"></label>
-<label>Party XP share (%) <input type="number" id="ff5vst_s_lv_share" min="0" max="100" value="${Math.round((cfg.levelDefaults?.partyShare ?? 0.6) * 100)}"></label>
-<label><input type="checkbox" id="ff5vst_s_lv_lit" ${cfg.levelDefaults?.numbersInProse ? 'checked' : ''}> LitRPG mode: the narrator may mention levels and XP</label>
-<label>Combat XP multiplier <select id="ff5vst_s_lv_cm" class="text_pole">${[[0.5, '×0.5'], [1, '×1 (normal)'], [1.5, '×1.5'], [2, '×2'], [3, '×3'], [5, '×5']].map(([v, l]) => `<option value="${v}" ${Number(cfg.levelDefaults?.combatMult ?? 1) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-<label>Stronger-foe bonus <select id="ff5vst_s_lv_gp" class="text_pole">${[[0, 'flat'], [0.8, 'gentle'], [1.2, 'normal'], [1.6, 'steep'], [2, 'very steep']].map(([v, l]) => `<option value="${v}" ${Number(cfg.levelDefaults?.gapPower ?? 1.2) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-<label>Stronger-foe bonus maximum <select id="ff5vst_s_lv_gm" class="text_pole">${[2, 3, 5, 10, 20, 50].map((v) => `<option value="${v}" ${Number(cfg.levelDefaults?.gapMax ?? 10) === v ? 'selected' : ''}>×${v}</option>`).join('')}</select></label>
-<hr>
-<label>Injection depth <input type="number" id="ff5vst_s_depth" min="0" max="4" value="${cfg.injectionDepth}"></label>
-<label>Snapshot limit <input type="number" id="ff5vst_s_snap" min="5" max="500" value="${cfg.snapshotLimit}"></label>
-<button class="menu_button" id="ff5vst_s_open">Open state panel</button>
+${grp('General', '', general, true)}
+${grp('Extractor', 'separate call', extractor)}
+${grp('State &amp; prompt', 'ledger injection, rollback', prompt)}
+${grp('RPG level defaults', 'chats that never saved their own', levels)}
+${grp('Character registry', 'switched on per chat in Modules', registrySettingsHtml())}
 </div></div></div>`;
     $('#extensions_settings2').append(html);
     const num = (id, key, lo, hi, def, float) => $(id).on('change', function () {
@@ -4078,13 +5081,19 @@ function buildSettingsUi() {
     $('#ff5vst_s_profile').on('change', function () { cfg.profileId = String(this.value || ''); saveSettingsDebounced(); });
     $('.ff5vst_settings .inline-drawer-toggle').on('click', () => $('#ff5vst_s_profile').html(profileOptionsHtml(cfg.profileId)));
     num('#ff5vst_s_temp', 'temperature', 0, 1.5, 0.2, true);
-    num('#ff5vst_s_maxtok', 'maxTokens', 300, 8000, 1600);
-    num('#ff5vst_s_retries', 'retries', 0, 3, 1);
+    num('#ff5vst_s_maxtok', 'maxTokens', 300, 8000, 2048);
+    num('#ff5vst_s_retries', 'retries', 0, 3, 2);
     num('#ff5vst_s_ctxn', 'contextMessages', 0, 3, 1);
     num('#ff5vst_s_timeout', 'timeoutSec', 20, 600, 150);
     $('#ff5vst_s_depth').on('change', function () { cfg.injectionDepth = clamp(parseInt(this.value, 10) || 0, 0, 4); saveSettingsDebounced(); inject(); });
     $('#ff5vst_s_snap').on('change', function () { cfg.snapshotLimit = clamp(parseInt(this.value, 10) || 60, 5, 500); saveSettingsDebounced(); });
     $('#ff5vst_s_open').on('click', () => togglePanel(true));
+    bindRegistrySettings();
+    const fset = (key, v) => { focusCfg()[key] = v; saveSettingsDebounced(); inject(); renderPanel(); };
+    $('#ff5vst_s_fc_mode').on('change', function () { fset('mode', this.value === 'all' ? 'all' : 'focus'); });
+    for (const [id, key, lo, hi, def] of [['#ff5vst_s_fc_recent', 'recent', 1, 50, 8], ['#ff5vst_s_fc_notes', 'notebookFull', 1, 20, 6], ['#ff5vst_s_fc_budget', 'budget', 0, 20000, 2500]]) {
+        $(id).on('change', function () { const v = parseInt(this.value, 10); fset(key, clamp(Number.isFinite(v) ? v : def, lo, hi)); });
+    }
     const lvd = () => (cfg.levelDefaults = { ...DEFAULT_SETTINGS.levelDefaults, ...(cfg.levelDefaults || {}) });
     $('#ff5vst_s_lv_pace').on('change', function () { lvd().pace = Number(this.value) || 1; saveSettingsDebounced(); inject(); });
     $('#ff5vst_s_lv_cap').on('change', function () { lvd().activityCap = clamp(parseInt(this.value, 10) || 0, 0, 20) / 100; saveSettingsDebounced(); });
@@ -4101,6 +5110,7 @@ function buildSettingsUi() {
 
 function onChatChanged() {
     closeForm();
+    regOnChatChanged();
     msgStatus.clear();
     getState();
     inject();
@@ -4118,6 +5128,7 @@ function wireEvents() {
     on(event_types.MESSAGE_RECEIVED, (id, type) => {
         if (!getSettings().enabled || type === 'impersonate' || type === 'quiet') return;
         queueMessage(Number(id));
+        regSchedule();
     });
     on(event_types.CHARACTER_MESSAGE_RENDERED, (id) => decorateMessage(Number(id)));
     on(event_types.MESSAGE_SWIPED, (id) => {
@@ -4162,17 +5173,21 @@ function wireEvents() {
     });
 }
 
+bindRegistryHost({ getSettings, getState, getChatKey, callExtractor, stripBlocks, isOn, renderPanel, afterQueue: (fn) => queue.then(fn).catch(() => {}) });
+
 let initialized = false;
 export async function init() {
     if (initialized || !$) return;
     initialized = true;
     getSettings();
+    regMigrateSettings();
     buildSettingsUi();
     buildPanel();
     injectToolbarButton();
     bindRollButtons();
     wireEvents();
     onChatChanged();
+    regWarnOldPlugin();
     if (getSettings().panelOpen) togglePanel(true);
     console.log('[VST] FF5 Verified State Tracker ready');
 }
