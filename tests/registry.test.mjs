@@ -5,7 +5,7 @@ import { vst } from './load.mjs';
 
 const {
     emptyState, getState, getSettings, regCfg, regMigrateSettings, regActive, regEmpty, regGet, regSave, regEnsure, regMerge, regMergeFacts, regMergeRels,
-    regRelKey, regRelSentence, regBuildPrompt, regFirstJson, regParse, regTexts, regInject, regRun, regCheckAuto, regSeed,
+    regRelKey, regRelSentence, regBuildPrompt, regFirstJson, regParse, regTexts, regInject, regRun, regCheckAuto, regSeed, regMeasure,
     regHeightChart, registryInner, registryBody, sectionsHtml, messageHtml, modulesHtml, MODULE_INFO, presetModules, MODULES,
     buildTemplate, regSchedule, enqueue, readImport,
     regMatchName, regResolveName, regKnownNames, regPlan, regSetField, regSetLock, regSetFlag, regAddEntity, regDeleteEntity, regAddFact, regRemoveFact, regResolveConflict,
@@ -114,6 +114,25 @@ test('key facts are append-only, deduplicated case-insensitively and capped (old
     assert.equal(e.fields.key_facts.length, REG_MAX_FACTS);
     assert.equal(e.fields.key_facts.at(-1), 'fact 14'); assert.ok(!e.fields.key_facts.includes('Fears fire'));
 });
+test('merge: sloppy types are coerced, not stored raw (booleans/objects, numeric age, imperial units)', () => {
+    fresh();
+    const r = regEmpty();
+    regMerge(r, upd({ A: { status: true, species: { kind: 'elf' }, age: 25, height: "5'6\"", weight: '80 lbs', physique: ['tall'] } }));
+    assert.deepEqual(r.entities.A.fields, { age: '25', height: '168cm', weight: '36kg' }, 'only text / number facts survive, units converted');
+    assert.equal(regMeasure('1.7 m', 'cm'), '170cm');
+    assert.equal(regMeasure('66 in', 'cm'), '168cm');
+    assert.equal(regMeasure('5 ft 6 in', 'cm'), '168cm');
+    regMerge(r, upd({ A: { age: '26 years' } }));
+    assert.equal(r.entities.A.fields.age, '26');
+    const before = r.pendingConflicts.length;
+    regMerge(r, upd({ A: { age: 26 } })); // numeric vs string is the same fact: no conflict churn
+    assert.equal(r.pendingConflicts.length, before);
+});
+test('key facts: non-text items are dropped, an object fact keeps its text', () => {
+    const e = { fields: {} };
+    assert.equal(regMergeFacts(e, [{ text: 'Scarred hand' }, 42, true, { kind: 'elf' }, 'Likes tea']), true);
+    assert.deepEqual(e.fields.key_facts, ['Scarred hand', 'Likes tea']);
+});
 test('an excluded character is never updated', () => {
     fresh();
     const r = regEmpty(); regEnsure(r, 'Bob').excludeFromExtraction = true;
@@ -131,6 +150,17 @@ test('relationships: valid edges are added once; unknown people and self-links a
     assert.equal(regMergeRels(r, [{ type: 'parent_child', parent: 'Halfrun', child: 'Runa' }]), 0, 'same fact, no duplicate');
     assert.equal(regRelSentence(r.relationships[0]), "Halfrun is Runa's parent. Runa is Halfrun's child.");
     assert.equal(regRelKey({ type: 'sibling', a: 'B', b: 'A' }), regRelKey({ type: 'sibling', a: 'A', b: 'B' }), 'symmetric types share a key');
+});
+test('relationships: synonyms and swapped role keys map to the canonical type instead of being dropped', () => {
+    fresh();
+    const r = regEmpty(); ['Halfrun', 'Runa', 'Tom', 'Ana'].forEach((n) => regEnsure(r, n));
+    assert.equal(regMergeRels(r, [{ type: 'mother', a: 'Halfrun', b: 'Runa' }, { type: 'friend', parent: 'Tom', child: 'Ana', label: 'is friends with' }]), 2);
+    assert.equal(r.relationships[0].type, 'parent_child'); assert.equal(r.relationships[0].parent, 'Halfrun');
+    assert.equal(r.relationships[1].type, 'other'); assert.equal(r.relationships[1].a, 'Tom'); assert.equal(r.relationships[1].label, 'is friends with');
+    assert.equal(regMergeRels(r, [{ type: 'Parent_Child', parent: 'Halfrun', child: 'Runa' }]), 0, 'same fact via a synonym: no duplicate');
+    const r2 = regEmpty(); ['A', 'B'].forEach((n) => regEnsure(r2, n));
+    assert.equal(regMergeRels(r2, [{ type: 'other', a: 'A', b: 'B', label: 42 }]), 1);
+    assert.ok(!('label' in r2.relationships[0]), 'a non-text label is dropped, not rendered as "42" / "[object Object]"');
 });
 test('relationships: an unlocked label is updated, a locked one queues a conflict', () => {
     fresh();

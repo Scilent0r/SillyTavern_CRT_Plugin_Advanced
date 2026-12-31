@@ -1690,12 +1690,17 @@ export function parseMessage(text) {
     return out;
 }
 
-/** Remove machine state blocks (VST comments, FF5 internal-states GFX, bare <internal_states>) but keep readable-media GFX. */
+/** Remove machine state blocks (VST comments, FF5 internal-states GFX, bare <internal_states>) but keep readable-media GFX.
+ *  Also drops reasoning-model framing the narrator may leak (Basalt channel headers, <think> blocks): control tokens, never story. */
 export function stripBlocks(text) {
     return String(text)
         .replace(vstBlockRe(), '')
         .replace(/<!--\s*GFX_START\s*-->[\s\S]*?<!--\s*GFX_END\s*-->/gi, (m) => (/internal_states|INTERNAL STATES/i.test(m) ? '' : m))
-        .replace(/<internal_states>[\s\S]*?(?:<\/internal_states>|$)/gi, '');
+        .replace(/<internal_states>[\s\S]*?(?:<\/internal_states>|$)/gi, '')
+        .replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '')
+        .replace(/(?:<\|start\|>\s*)?(?:assistant\s+)?to=(?!user\b)[^<|\s]+<\|message\|>[\s\S]*?(?=(?:<\|start\|>\s*)?(?:assistant\s+)?to=[^<|\s]+<\|message\|>|$)/gi, '')
+        .replace(/<\|start\|>\s*(?:assistant\s+)?to=[^<|\s]+<\|message\|>/gi, '')
+        .replace(/<\|[^|]*\|>/g, '');
 }
 
 /** stripBlocks + trailing whitespace tidy, used when rewriting the stored message. */
@@ -2131,7 +2136,15 @@ async function callExtractor(system, user, cfg, schema, strict = true, schemaNam
             { stream: false, signal: null, extractData: true, includePreset: true, includeInstruct: true },
             { temperature: cfg.temperature, top_p: 1, frequency_penalty: 0, presence_penalty: 0 },
         );
-        return String(res?.content ?? '');
+        // sendRequest's shape varies by source: a string, { content }, or a chat-completion-ish wrapper. Never hand the
+        // parser "[object Object]" / "" for a shape we can still read the text out of.
+        if (typeof res === 'string') return res;
+        if (typeof res?.content === 'string') return res.content;
+        if (res?.content != null) return JSON.stringify(res.content);
+        const msg = res?.choices?.[0]?.message?.content ?? res?.choices?.[0]?.text;
+        if (typeof msg === 'string') return msg;
+        if (msg != null) return JSON.stringify(msg);
+        return '';
     }
     if (cfg.profileId && !hasProfiles) console.warn('[VST] Connection Manager unavailable - using the current connection for extraction');
     const jsonSchema = schema ? { name: schemaName, strict, value: schema } : null;
@@ -2165,7 +2178,9 @@ async function askJson({ system, user, keys, schema, accept, dbg }) {
             lastErr = String(e?.message || e);
             dbg.error = lastErr;
             console.warn(`[VST] extractor attempt ${a + 1}/${attempts} failed:`, lastErr);
-            useSchema = false; // a schema the backend can't honor must not block the retry
+            // Only drop the schema when the backend rejected the schema itself: a parse / timeout / accept failure is exactly
+            // when the constraint is most needed, and a schema-less retry of a fine-tune tends to go back to channels / prose.
+            if (/schema|json_schema|strict|unsupported.*parameter|invalid.*parameter/i.test(lastErr)) useSchema = false;
             if (/cancel|abort|stop/i.test(lastErr)) break;
         }
     }
@@ -2915,7 +2930,9 @@ async function backfill() {
 
 const PF_TEMPLATE = { checks: [] };
 const PF_KEYS = Object.keys(PF_TEMPLATE);
-const PF_SCHEMA = objOf({ checks: arrOf(objOf({ who: S, action: S, risk: S, difficulty: enumOf(['easy', 'moderate', 'hard', 'impossible']), domain: enumOf(DOMAINS), target: S, target_rank: enumOf([...RANK_IDS, 'unknown']), actor_rank: enumOf([...RANK_IDS, 'unknown']) })) });
+// target_rank / actor_rank are described only when the levels module is on, so they must be OPTIONAL: a strict schema that
+// requires them rejects the whole answer from a model that correctly omits them. (objOf requires every property.)
+const PF_SCHEMA = { type: 'object', properties: { checks: arrOf({ type: 'object', properties: { who: S, action: S, risk: S, difficulty: enumOf(['easy', 'moderate', 'hard', 'impossible']), domain: enumOf(DOMAINS), target: S, target_rank: enumOf([...RANK_IDS, 'unknown']), actor_rank: enumOf([...RANK_IDS, 'unknown']) }, required: ['who', 'action', 'risk', 'difficulty', 'domain', 'target'], additionalProperties: false }) }, required: ['checks'], additionalProperties: false };
 const PF_MAX_NPC = 2;
 
 const PF_SYSTEM = [

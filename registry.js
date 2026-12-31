@@ -152,11 +152,42 @@ const regEq = (a, b) => {
         const y = (Array.isArray(b) ? b : [b]).map(String).sort();
         return x.length === y.length && x.every((v, i) => v === y[i]);
     }
+    // A numeric 25 and the string "25" are the same fact (sloppy models mix types); a boolean never equals a string.
+    if ((typeof a === 'number' && typeof b === 'string') || (typeof a === 'string' && typeof b === 'number')) return String(a) === String(b);
     return a === b;
 };
 
 export const regNum = (raw) => { const m = String(raw ?? '').trim().match(/\d+(\.\d+)?/); return m ? m[0] : null; };
-export const regMeasure = (raw, unit) => { const n = regNum(raw); return n ? `${n}${unit}` : null; };
+
+/** Coerce a free-text field to a plain string; objects, arrays and booleans are not text ("true", "[object Object]" must never be stored). */
+export const regText = (raw) => {
+    if (typeof raw === 'string') return raw.trim() || null;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+    return null;
+};
+
+/** Canonical measure: height in cm, weight in kg. Converts imperial units ("5'6\"", "5 ft 6", "80 lbs", "1.7 m") instead of keeping the first number with the wrong unit. */
+export function regMeasure(raw, unit) {
+    const s = String(raw ?? '').trim();
+    if (!s) return null;
+    if (unit === 'cm') {
+        const ft = s.match(/(\d+(?:\.\d+)?)\s*(?:'|ft\.?|feet)\b/i);
+        if (ft) {
+            const inch = s.match(/(\d+(?:\.\d+)?)\s*(?:"|in\.?|inch(?:es)?)/i);
+            return `${Math.round((Number(ft[1]) * 12 + (inch ? Number(inch[1]) : 0)) * 2.54)}cm`;
+        }
+        const inchOnly = s.match(/(\d+(?:\.\d+)?)\s*(?:"|in\.?|inch(?:es)?)/i);
+        if (inchOnly) return `${Math.round(Number(inchOnly[1]) * 2.54)}cm`;
+        const metres = s.match(/(\d+(?:\.\d+)?)\s*m\b/i);
+        if (metres) return `${Math.round(Number(metres[1]) * 100)}cm`;
+    }
+    if (unit === 'kg') {
+        const lbs = s.match(/(\d+(?:\.\d+)?)\s*(?:lb\.?|lbs\.?|pounds?)\b/i);
+        if (lbs) return `${Math.round(Number(lbs[1]) * 0.45359237)}kg`;
+    }
+    const n = regNum(s);
+    return n ? `${n}${unit}` : null;
+}
 
 /** Which tracked name does `raw` mean (any case, short or long form, exactly one fit)? See matchName. */
 export const regMatchName = (raw, names) => matchName(raw, names);
@@ -189,13 +220,35 @@ export function regRelSentence(rel) {
     }
 }
 
+/** Sloppy models write synonyms ("mother", "Parent_Child", "friend") and swap role keys; map them onto the canonical types instead of dropping the fact. */
+const REG_REL_SYNONYMS = [
+    ['parent_child', ['parent_child', 'parent-child', 'parentchild', 'parent/child', 'mother', 'father', 'parent', 'child', 'parents']],
+    ['spouse', ['spouse', 'spouses', 'married', 'marriage', 'husband', 'wife', 'partners']],
+    ['sibling', ['sibling', 'siblings', 'brother', 'sister', 'brothers', 'sisters']],
+    ['other', ['other', 'friend', 'friends', 'enemy', 'enemies', 'rival', 'rivals', 'ally', 'allies', 'acquaintance', 'partner', 'mentor', 'employer']],
+];
+const normRelType = (t) => {
+    const k = String(t ?? '').trim().toLowerCase().replace(/\s+/g, '_');
+    if (REG_REL_TYPES.includes(k)) return k;
+    return REG_REL_SYNONYMS.find(([, words]) => words.includes(k))?.[0] ?? null;
+};
+
 function regRelValid(rel, r) {
-    if (!isObj(rel) || !REG_REL_TYPES.includes(rel.type)) return false;
-    const roles = rel.type === 'parent_child' ? ['parent', 'child'] : ['a', 'b'];
+    if (!isObj(rel)) return false;
+    const type = normRelType(rel.type);
+    if (!type) return false;
+    const roles = type === 'parent_child' ? ['parent', 'child'] : ['a', 'b'];
+    // Role keys may be swapped wholesale ({a,b} for a parent, {parent,child} for a spouse); the first of the pair is the first role.
+    const alt = type === 'parent_child' ? ['a', 'b'] : ['parent', 'child'];
+    const pick = (k, i) => rel[k] ?? rel[alt[i]];
     const res = {};
-    for (const k of roles) { const c = regResolveName(r, rel[k]); if (!c) return false; res[k] = c; }
+    for (let i = 0; i < roles.length; i++) { const c = regResolveName(r, pick(roles[i], i)); if (!c) return false; res[roles[i]] = c; }
     if (res[roles[0]] === res[roles[1]]) return false;
-    Object.assign(rel, res);
+    Object.assign(rel, { type }, res);
+    if (type === 'other') {
+        // A label is prose: only a real string counts (a number/boolean/object label renders as "42" / "[object Object]").
+        if (typeof rel.label === 'string' && rel.label.trim()) rel.label = rel.label.trim(); else delete rel.label;
+    }
     return true;
 }
 
@@ -213,7 +266,8 @@ export function regMergeRels(r, proposed) {
     let touched = 0;
     for (const raw of asArr(proposed)) {
         if (!regRelValid(raw, r)) continue;
-        const rel = { ...raw };
+        // Keep only the canonical shape: unknown keys from a sloppy answer must not be persisted verbatim.
+        const rel = raw.type === 'parent_child' ? { type: raw.type, parent: raw.parent, child: raw.child } : { type: raw.type, a: raw.a, b: raw.b, ...(raw.label ? { label: raw.label } : {}) };
         const key = regRelKey(rel);
         const ex = r.relationships.find((x) => regRelKey(x) === key);
         if (ex) {
@@ -236,10 +290,15 @@ export function regMergeRels(r, proposed) {
 /* ---------- merging an extraction ---------- */
 
 export function regMergeFacts(entity, proposed) {
-    const list = asArr(proposed).map((f) => String(f).trim()).filter(Boolean);
+    // Facts are append-only and evict the oldest at the cap, so a non-text item must never become a permanent "[object Object]" fact.
+    const list = asArr(proposed).map((f) => {
+        if (typeof f === 'string') return f.trim();
+        if (isObj(f)) return regText(f.text ?? f.fact ?? f.value ?? f.description); // an object fact: keep its text, drop the wrapper
+        return null;
+    }).filter(Boolean);
     if (!list.length) return false;
     if (!Array.isArray(entity.fields.key_facts)) entity.fields.key_facts = [];
-    const have = new Set(entity.fields.key_facts.map((f) => f.toLowerCase()));
+    const have = new Set(entity.fields.key_facts.map((f) => String(f).toLowerCase()));
     let added = false;
     for (const f of list) {
         if (have.has(f.toLowerCase())) continue; // append-only: a fact is never rewritten or dropped by extraction
@@ -264,8 +323,13 @@ export function regMerge(r, result, known = [], out = {}, { aliases = {}, ignore
         for (const f of REG_FIELDS) {
             if (data[f] === undefined || data[f] === null || data[f] === '') continue;
             let v = data[f];
-            if (f === 'sex') { v = String(v).trim().toLowerCase(); if (v !== 'male' && v !== 'female') continue; }
-            if (REG_UNITS[f]) { v = regMeasure(v, REG_UNITS[f]); if (!v) continue; }
+            if (f === 'sex') { v = regText(v); if (!v) continue; v = v.toLowerCase(); if (v !== 'male' && v !== 'female') continue; }
+            else if (REG_UNITS[f]) { v = regMeasure(v, REG_UNITS[f]); if (!v) continue; }
+            else {
+                v = regText(v); // booleans / objects / arrays are not a fact ("Status: true", "[object Object]")
+                if (v === null) continue;
+                if (f === 'age') { const n = regNum(v); if (n !== null) v = n; } // "17 years" -> "17" (regLine renders "17 y/o")
+            }
             const cur = e.fields[f];
             if (!e.locks[f]) {
                 if (regEq(cur, v)) continue;
@@ -613,6 +677,7 @@ export function regMergeEntity(r, fromName, intoName) {
         return true;
     });
     for (const c of r.pendingConflicts) if (c.entity === from) c.entity = into;
+    for (const c of r.pendingRelationshipConflicts) if (c.proposedEdge) for (const k of ['a', 'b', 'parent', 'child']) if (c.proposedEdge[k] === from) c.proposedEdge[k] = into;
     delete r.entities[from];
     return { ok: true, message: `Merged ${from} into ${into}.` };
 }

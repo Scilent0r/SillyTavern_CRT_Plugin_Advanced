@@ -25,8 +25,30 @@ export function stripChannels(text) {
         if (!userHeaders.length) return '';
         const last = userHeaders[userHeaders.length - 1];
         t = t.slice(last.index + last[0].length);
+        // A trailing channel (reasoning / commentary after the answer) still has a body: cut at its header, complete or not.
+        const next = t.search(/(?:^|\n)\s*(?:<\|start\|>\s*)?(?:assistant\s+)?to=[A-Za-z0-9_.\-]+(?:<\|message\|>)?/i);
+        if (next >= 0) t = t.slice(0, next);
+    } else {
+        // Open header with no <|message|> yet (e.g. `<|start|>assistant to=user` at the very end): the framing token alone must not leak into the answer.
+        t = t.replace(/^\s*(?:<\|start\|>\s*)?(?:assistant\s+)?to=[A-Za-z0-9_.\-]+\s*/i, '');
     }
-    return t.replace(/to=[^<|\s]*<\|message\|>/gi, '').replace(/<\|[^|]*\|>/g, '');
+    // Drop framing tokens, but never inside a quoted string: a `<|...|>` inside a JSON string value is data.
+    let out = ''; let inStr = false; let esc_ = false;
+    for (let i = 0; i < t.length; i++) {
+        const c = t[i];
+        if (inStr) {
+            out += c;
+            if (esc_) esc_ = false; else if (c === '\\') esc_ = true; else if (c === '"') inStr = false;
+            continue;
+        }
+        if (c === '"') { inStr = true; out += c; continue; }
+        if (c === '<' && t[i + 1] === '|') {
+            const end = t.indexOf('|>', i + 2);
+            if (end >= 0) { i = end + 1; continue; }
+        }
+        out += c;
+    }
+    return out.replace(/to=[^<|\s]*<\|message\|>/gi, '');
 }
 
 /** Reasoning / fence cleanup shared by every extractor parser: paired <think> blocks, an unclosed one (when it holds no JSON), ``` fences. */
