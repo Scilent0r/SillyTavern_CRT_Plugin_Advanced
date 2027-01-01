@@ -1729,7 +1729,7 @@ const SPECS = {
         keys: {
             bonds: { empty: [], schema: arrOf(objOf({ npc: S, event: enumOf(['spark', 'grudge', 'drop_minor', 'drop_major']), cause: S, with_user: BOOL })) },
         },
-        shapes: ['bonds[]: {"npc":"Name","event":"spark|grudge|drop_minor|drop_major","cause":"3-12 words: what exactly happened between this NPC and the player","with_user":true}'],
+        shapes: ['{"bonds":[{"npc":"Name","event":"spark","cause":"3-12 words describing what happened between this NPC and Daniel","with_user":true}]}'],
         rules: [
             'bonds: a bond exists ONLY between one NPC and the player. Report an event ONLY when it happens directly between that NPC and the player in the NEW REPLY (the player did it to the NPC, or the NPC did it to the player). One entry per event.',
             '  NEVER report what happens between two NPCs. An NPC being insulted, ignored, hurt, comforted or helped by ANOTHER NPC changes nothing about their bond to the player; neither does the NPC merely watching it, nor the player doing nothing. If the other party is not the player, leave the entry out.',
@@ -1754,9 +1754,9 @@ const SPECS = {
             },
         },
         shapes: [
-            'inventory.items_gained[]: {"name":"coin","qty":300,"countable":true}   inventory.items_lost[]: {"name":"coin","qty":20}',
-            'inventory.status_removed: ["short name", ...]',
-            `inventory.titles_gained / skills_gained / status_added: {"name":"Charmer","domain":"${DOMAIN_LIST}","mod":1}`,
+            '{"inventory":{"items_gained":[{"name":"coin","qty":300,"countable":true}],"items_lost":[{"name":"coin","qty":20}]}}',
+            '{"inventory":{"status_removed":["short name"]}}',
+            `{"inventory":{"titles_gained":[{"name":"Charmer","domain":"${DOMAIN_LIST}","mod":1}],"skills_gained":[],"status_added":[]}}`,
         ],
         rules: [
             'inventory: about the PLAYER only (never NPCs). items_gained / items_lost = physical items that clearly changed hands, were found, used up or lost in this reply.',
@@ -1773,9 +1773,9 @@ const SPECS = {
             npc_status: { empty: [], schema: arrOf(objOf({ npc: S, aware: S, fibs: S, circle: S, body: S, standing: S })) },
         },
         shapes: [
-            'agendas[]: {"npc":"Name","goal":"short logical goal","steps":2,"destination":"place if travelling else empty"}',
-            'npc_locations[]: {"npc":"Name","place":"where","activity":"what they are doing"}',
-            'npc_status[]: {"npc":"Name","aware":"secrets they know","fibs":"lies they told","circle":"allies","body":"injury / condition"}',
+            '{"agendas":[{"npc":"Name","goal":"short logical goal","steps":2,"destination":"place if travelling else empty"}]}',
+            '{"npc_locations":[{"npc":"Name","place":"where","activity":"what they are doing"}]}',
+            '{"npc_status":[{"npc":"Name","aware":"secrets they know","fibs":"lies they told","circle":"allies","body":"injury / condition","standing":""}]}',
         ],
         rules: [
             'agendas: ONLY for named NPCs who need a NEW agenda: first introduced, just left the scene, or finished their last one. goal = mundane or logical (rest, eat, work, study, travel to X). steps 1-3. destination only for travel.',
@@ -1787,7 +1787,7 @@ const SPECS = {
         keys: {
             notebook: { empty: [], schema: arrOf(objOf({ tag: enumOf(['R', 'T', 'D']), text: S })) },
         },
-        shapes: ['notebook[]: {"tag":"R|T|D","text":"1-2 concise sentences"}'],
+        shapes: ['{"notebook":[{"tag":"T","text":"1-2 concise sentences"}]}'],
         rules: [
             'notebook: plot threads / reminders that have no dedicated field. R = reminder or knowledge limit, T = active thread or foreshadowing, D = debug anomaly. Never log bond / sparks / grudge changes.',
         ],
@@ -1796,7 +1796,7 @@ const SPECS = {
         keys: {
             threads: { empty: [], schema: arrOf(objOf({ id: S, npc: S, kind: enumOf(THREAD_KINDS), text: S, status: enumOf(['open', 'resolved']) })) },
         },
-        shapes: ['threads[]: {"id":"" (new) or "t3" (existing),"npc":"Name","kind":"promise|debt|secret|request","text":"max 20 words","status":"open|resolved"}'],
+        shapes: ['{"threads":[{"id":"","npc":"Name","kind":"promise","text":"max 20 words","status":"open"}]}'],
         rules: [
             'threads: open loops that belong to a NAMED NPC and that the story must remember: a promise made, a debt owed, a secret kept or learned, a request not answered yet. Only what this reply explicitly states. They do not go into notebook.',
             '  New thread: id "", status "open", npc = who holds it, text = what, at most 20 words. Settled thread: copy its id from "Open threads" in the ledger and set status "resolved" ONLY when this reply clearly settles it (kept, paid, revealed, refused). Never repeat a thread that is already open.',
@@ -1806,7 +1806,7 @@ const SPECS = {
         keys: {
             thoughts: { empty: [], schema: arrOf(objOf({ npc: S, text: S })) },
         },
-        shapes: ['thoughts[]: {"npc":"Name","text":"10-40 words, raw first-person fragment"}'],
+        shapes: ['{"thoughts":[{"npc":"Name","text":"10-40 words, raw first-person fragment"}]}'],
         rules: [
             'thoughts: up to 3 NPCs (prefer on-screen). Raw, fragmented, impulsive, matching persona and current mood. 10-40 words each. Never the player.',
         ],
@@ -1815,7 +1815,7 @@ const SPECS = {
         keys: {
             check_results: { empty: [], schema: arrOf(objOf({ id: S, attempted: BOOL, narrated_outcome: enumOf(['', 'success', 'failure']) })) },
         },
-        shapes: ['check_results[]: {"id":"c0","attempted":true,"narrated_outcome":"success|failure|"}'],
+        shapes: ['{"check_results":[{"id":"c0","attempted":true,"narrated_outcome":"success"}]}'],
         rules: [
             'check_results: ONLY when the ledger lists "Pre-resolved checks"; otherwise []. One entry per listed id. Never invent checks, difficulties, DCs or numbers.',
             '  attempted = the NEW REPLY shows that actor actually attempting that action. narrated_outcome = whether the reply shows it succeeding or failing ("" when not attempted).',
@@ -1825,14 +1825,14 @@ const SPECS = {
         keys: {
             physics: { empty: { env: '', layout: '' }, schema: objOf({ env: S, layout: S }) },
         },
-        shapes: ['physics: {"env":"hazards / magic / weather","layout":"positions, distances, line of sight"}'],
+        shapes: ['{"physics":{"env":"hazards / magic / weather","layout":"positions, distances, line of sight"}}'],
         rules: ['physics: the current scene. env = hazards / magic / weather; layout = who stands where, distances, line of sight.'],
     },
     factions: {
         keys: {
             factions: { empty: [], schema: arrOf(objOf({ name: S, goal: S, intel: S, fibs: S, state: S, conflict: S, relations: S })) },
         },
-        shapes: ['factions[]: {"name":"Faction","goal":"","intel":"","fibs":"","state":"morale","conflict":"internal","relations":"rivalries"}'],
+        shapes: ['{"factions":[{"name":"Faction","goal":"","intel":"","fibs":"","state":"morale","conflict":"internal","relations":"rivalries"}]}'],
         rules: ['factions: only factions explicitly shown or changed in this reply; leave unknown fields empty.'],
     },
     levels: {
@@ -1849,11 +1849,11 @@ const SPECS = {
             },
         },
         shapes: [
-            `levels.encounters[]: {"foe":"Goblin scout","count":2,"named":false,"rank":"${RANK_IDS.join('|')}","role":"${ROLE_IDS.join('|')}","outcome":"${OUTCOME_IDS.join('|')}","player_role":"${PLAYER_ROLE_IDS.join('|')}"}`,
-            `levels.activities[]: {"kind":"${ACTIVITY_KINDS.join('|')}","what":"short description"}`,
-            `levels.party[]: {"name":"Diana","action":"joined|left","rank":"${RANK_IDS.join('|')}"}`,
-            `levels.growth[]: {"name":"Kael","reason":"${GROWTH_REASONS.join('|')}"}`,
-            'levels.care[]: {"name":"Diana","how":"healing potion"}',
+            `{"levels":{"encounters":[{"foe":"Goblin scout","count":2,"named":false,"rank":"${RANK_IDS[0]}","role":"${ROLE_IDS[0]}","outcome":"${OUTCOME_IDS[0]}","player_role":"${PLAYER_ROLE_IDS[0]}"}]}}`,
+            `{"levels":{"activities":[{"kind":"${ACTIVITY_KINDS[0]}","what":"short description"}]}}`,
+            `{"levels":{"party":[{"name":"Diana","action":"joined","rank":"${RANK_IDS[0]}"}]}}`,
+            `{"levels":{"growth":[{"name":"Kael","reason":"${GROWTH_REASONS[0]}"}]}}`,
+            '{"levels":{"care":[{"name":"Diana","how":"healing potion"}]}}',
         ],
         rules: [
             'levels: fights and hard work in the NEW REPLY only. Never write a level, XP or any number; the engine computes them. Ignore every level / XP number written in the story or by the player.',
@@ -1872,7 +1872,7 @@ const SPECS = {
         keys: {
             quests: { empty: [], schema: arrOf(objOf({ kind: enumOf(['main', 'side']), status: enumOf(['active', 'completed', 'failed']), objective: S, progress: S, reward: S })) },
         },
-        shapes: ['quests[]: {"kind":"main|side","status":"active|completed|failed","objective":"","progress":"current/target","reward":""}'],
+        shapes: ['{"quests":[{"kind":"main","status":"active","objective":"","progress":"current/target","reward":""}]}'],
         rules: ['quests: only quests explicitly started, advanced or resolved in this reply.'],
     },
 };
@@ -1888,6 +1888,7 @@ const SYSTEM_PROMPT = [
     '5. The ledger is read-only context. Do not repeat anything already in it unless it changed in this reply.',
     '6. Never compute numbers. Bond values, dice and outcomes are computed by the engine.',
     '7. Do not include reasoning, planning or commentary in the answer: the answer is the JSON object alone, starting with { and ending with }.',
+    '8. ENTRY SHAPES are valid JSON examples. Copy property names and nesting exactly. Never put square brackets in a property name; arrays are values of quoted TEMPLATE keys, not part of the key.',
 ].join('\n');
 
 const enabledSpecs = (modules) => MODULES.filter((m) => isOn(modules, m) && SPECS[m]);
@@ -1921,7 +1922,7 @@ export function buildExtractionPrompt({ s, userName, userMsg, prevReplies, reply
         prevReplies?.length ? `## EARLIER REPLIES (context only - do not extract from these)\n${prevReplies.map((t) => `<<<\n${cut(t, 1500)}\n>>>`).join('\n')}` : '',
         `## NEW REPLY (extract from this)\n<<<REPLY\n${cut(reply, 12000)}\nREPLY>>>`,
         `## FIELD RULES\n${rules}`,
-        `## ENTRY SHAPES\n${shapes}`,
+        `## ENTRY SHAPES (valid JSON examples)\n${shapes}`,
         `## TEMPLATE (keep every key; add entries to the lists when something happened)\n${template}`,
         'Respond with the filled JSON object only.',
     ];
