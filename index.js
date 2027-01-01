@@ -21,7 +21,7 @@
  */
 import { getContext, extension_settings } from '../../../extensions.js';
 import { eventSource, event_types, extension_prompt_roles, extension_prompt_types, saveSettingsDebounced } from '../../../../script.js';
-import { esc, isObj, asArr, clamp, withTimeout, newDebug, row, chk, nin, sel, grp, matchName, nameTokens, extractJsonObjectLoose } from './util.js';
+import { esc, isObj, asArr, clamp, withTimeout, newDebug, recordDebugAttempt, row, chk, nin, sel, grp, matchName, nameTokens, extractJsonObjectLoose } from './util.js';
 import { REG_DEFAULTS, regActive, regPlan, regResolveName, regMergeEntity, regDeleteEntity, bindRegistryHost, bindRegistryActions, registrySettingsHtml, bindRegistrySettings, regGet, regSave, regEmpty, regInject, regSchedule, regOnChatChanged, regMigrateSettings, regWarnOldPlugin, regRerender, regDebug, regBadge, regStamp, registryBody, regHoldRender } from './registry.js';
 export * from './registry.js';
 
@@ -2162,21 +2162,27 @@ async function askJson({ system, user, keys, schema, accept, dbg }) {
     let lastErr = 'unknown error';
     let useSchema = !!schema;
     const attempts = Math.max(0, cfg.retries | 0) + 1;
+    // A new extraction pass must not inherit diagnostics from a previous pass.
+    dbg.attempts = 0;
+    dbg.error = '';
+    dbg.raw = '';
+    dbg.attemptLog = [];
     for (let a = 0; a < attempts; a++) {
         dbg.attempts = a + 1;
+        let raw = '';
         try {
             const prompt = a === 0 ? user : `${user}\n\n[RETRY ${a}: your previous answer was rejected: ${lastErr}. Output ONLY one JSON object starting with { and ending with }. No reasoning, no commentary, no code fences, no text before or after.]`;
             // A retry with the same budget truncates again when the first answer was cut off (reasoning counts toward the budget).
             const attemptCfg = a === 0 ? cfg : { ...cfg, maxTokens: Math.min(8000, Math.round(cfg.maxTokens * 1.5)) };
-            const raw = await withTimeout(callExtractor(system, prompt, attemptCfg, useSchema ? schema : null), Math.max(10, cfg.timeoutSec) * 1000, 'extractor');
-            dbg.raw = String(raw);
+            raw = await withTimeout(callExtractor(system, prompt, attemptCfg, useSchema ? schema : null), Math.max(10, cfg.timeoutSec) * 1000, 'extractor');
             const obj = extractJsonObject(raw, keys);
             if (!obj) throw new Error('no JSON object with the template keys was found in the response');
             accept?.(obj, a < attempts - 1);
+            recordDebugAttempt(dbg, a + 1, raw, '');
             return { ok: true, obj };
         } catch (e) {
             lastErr = String(e?.message || e);
-            dbg.error = lastErr;
+            recordDebugAttempt(dbg, a + 1, raw, lastErr);
             console.warn(`[VST] extractor attempt ${a + 1}/${attempts} failed:`, lastErr);
             // Only drop the schema when the backend rejected the schema itself: a parse / timeout / accept failure is exactly
             // when the constraint is most needed, and a schema-less retry of a fine-tune tends to go back to channels / prose.
@@ -3780,9 +3786,15 @@ function renderPanelStatus() {
 
 function debugHtml() {
     const blk = (label, text) => `<details class="ff5vst_hist"><summary>${label}</summary><pre class="ff5vst_pre">${esc(cut(text, 9000))}</pre></details>`;
-    const one = (title, d, what) => (d.when == null
-        ? `<div class="ff5vst_muted">${title}: nothing yet.</div>`
-        : `<div class="ff5vst_muted"><b>${title}</b> · ${what} · ${esc(d.when)} · attempt(s): ${d.attempts}${d.error ? ` · <span style="color:#f38ba8">${esc(d.error)}</span>` : ''}</div>${blk('raw response', d.raw || '(empty)')}${blk('prompt sent', d.user)}`);
+    const one = (title, d, what) => {
+        if (d.when == null) return `<div class="ff5vst_muted">${title}: nothing yet.</div>`;
+        const attempts = Array.isArray(d.attemptLog) && d.attemptLog.length
+            ? d.attemptLog.map((entry) => `<div class="ff5vst_muted"><b>Attempt ${entry.attempt}</b> · ${entry.error
+                ? `<span style="color:#f38ba8">rejected: ${esc(entry.error)}</span>`
+                : '<span style="color:#a6e3a1">accepted</span>'}</div>${blk(`attempt ${entry.attempt} raw response`, entry.raw || '(empty)')}`).join('')
+            : `${blk('raw response', d.raw || '(empty)')}${d.error ? `<div class="ff5vst_muted" style="color:#f38ba8">${esc(d.error)}</div>` : ''}`;
+        return `<div class="ff5vst_muted"><b>${title}</b> · ${what} · ${esc(d.when)} · attempt(s): ${d.attempts}${d.error ? ` · <span style="color:#f38ba8">${esc(d.error)}</span>` : ''}</div>${attempts}${blk('prompt sent', d.user)}`;
+    };
     const iv = ivInfo.when
         ? `<div class="ff5vst_muted"><b>Interceptor</b> · last call ${esc(ivInfo.when)} · type: ${esc(ivInfo.type)}${ivInfo.note ? ` · <span style="color:#f9e2af">${esc(ivInfo.note)}</span>` : ''}</div>`
         : '<div class="ff5vst_muted"><b>Interceptor</b>: never called since SillyTavern loaded (is "generate_interceptor" in manifest.json, and was the page reloaded?)</div>';
