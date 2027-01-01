@@ -10,6 +10,14 @@ export function withTimeout(promise, ms, label) {
 }
 export const newDebug = () => ({ key: null, idx: null, when: null, error: '', raw: '', system: '', user: '', attempts: 0, attemptLog: [] });
 
+/** Start a clean diagnostic history for one extraction pass. */
+export function resetDebugAttempts(dbg) {
+    dbg.attempts = 0;
+    dbg.error = '';
+    dbg.raw = '';
+    dbg.attemptLog = [];
+}
+
 /** Keep each retry's result together; the latest attempt also populates the legacy summary fields. */
 export function recordDebugAttempt(dbg, attempt, raw, error = '') {
     const entry = { attempt, raw: String(raw ?? ''), error: String(error ?? '') };
