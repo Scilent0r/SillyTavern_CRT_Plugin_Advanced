@@ -8,7 +8,17 @@ export function withTimeout(promise, ms, label) {
     const timer = new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${label || 'operation'} timed out after ${Math.round(ms / 1000)}s`)), ms); });
     return Promise.race([promise, timer]).finally(() => clearTimeout(t));
 }
-export const newDebug = () => ({ key: null, idx: null, when: null, error: '', raw: '', system: '', user: '', attempts: 0 });
+export const newDebug = () => ({ key: null, idx: null, when: null, error: '', raw: '', system: '', user: '', attempts: 0, attemptLog: [] });
+
+/** Keep each retry's result together; the latest attempt also populates the legacy summary fields. */
+export function recordDebugAttempt(dbg, attempt, raw, error = '') {
+    const entry = { attempt, raw: String(raw ?? ''), error: String(error ?? '') };
+    dbg.attemptLog ??= [];
+    dbg.attemptLog.push(entry);
+    dbg.raw = entry.raw;
+    dbg.error = entry.error;
+    return entry;
+}
 
 /* ---------- tolerant JSON: models (esp. fine-tunes on single-slot backends) ---------- */
 
