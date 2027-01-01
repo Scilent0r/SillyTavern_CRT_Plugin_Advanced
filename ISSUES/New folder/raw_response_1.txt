@@ -1,0 +1,27 @@
+{
+ "location": "University Board Game Club — Table Center",
+ "bonds": [
+  {"npc": "Mira", "event": "spark", "cause": "Mira riding Daniel, walls squeezing around him intimately", "with_user": true},
+  {"npc": "Runa", "event": "spark", "cause": "Runa pressed body against Daniel's side, hand reached across Mira to touch him through gap between bodies; grabbed his bare shoulder and squeezed into muscle", "with_user": true}
+ ],
+ "notebook": [
+  {"tag": "T", "[T] Mira explicitly permitted Runa to keep her hand reaching across Mira's back touching Daniel through the gap between their bodies. Three-way physical dynamic now active around Daniel.", "" : ""}
+ ],
+ "threads": [],
+ "agendas": [],
+ "npc_locations": [
+  {"npc": "Mira", "place": "University Board Game Club — Table Center", "activity": "Riding Daniel's lap, hips grinding, both hands pressed flat against his chest; allowed Runa's hand to touch Daniel through the gap between their bodies"},
+  {"npc": "Runa", "place": "University Board Game Club — Table Center", "activity": "[STRING_PLACEHOLDER_3]"},
+  {"npc": "Vivi", "place": "University Board Game Club — Table Center", "[T] Kneeling on the floor beside Runa, bare skin exposed, holding Runa's arm where it crosses Mira's back; present and close but not yet touching Daniel directly"}
+ ],
+ "npc_status": [],
+ "thoughts": [
+  {"npc": "Mira", "text": "He is tightening inside me. Close. She can reach him too — her hand is fine. I don't share what I want but he should feel every inch of this."},
+  {"npc": "Runa", "text": "[T] Finally a piece of him — my fingertips pressed against his chest through the gap between our bodies and hers. I can't just watch anymore while she has all of him."},
+  {"npc": "Vivi", "text": "[T] I'm here. Watching him with her while Runa reaches across. Still better than being anywhere else. My knees hurt but I won't move away from this."}
+ ],
+ "physics": {
+  "env": "Cold room — sealed windows, no ventilation; outside temp 12°C; stale air; cold linoleum floor pressing against bare skin",
+  "layout": "[T] Mira seated on Daniel's lap (straddling); Runa pressed flush against Daniel's left side with knee driven between his thigh and Mira's hip, arm reaching across Mira's back to touch Daniel through the gap; Vivi kneeling on the floor beside Runa, holding Runa's arm; all three NPCs visible to each other in tight cluster around Daniel's chair"
+ }
+}

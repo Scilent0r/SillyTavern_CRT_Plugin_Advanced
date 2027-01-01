@@ -1,0 +1,99 @@
+raw response
+
+{
+ "location": "University Board Game Club — Table Center",
+ "bonds": [
+  {"npc": "Mira", "event": "spark", "cause": "Mira grinding on Daniel, refusing to pull out", "with_user": true},
+  {"npc": "Runa", "event": "spark", "cause": "Runa's palm sliding lower on Daniel's stomach claiming him", "with_user": true},
+  {"npc": "Vivi", "event": "spark", "cause": "Vivi stepping closer, hand locked on Daniel's wrist wanting to touch him", "with_user": true}
+ ],
+ "notebook": [
+  {"tag": "T", "text": "[T] Mira told Vivi and Daniel she will make him wait a little longer — implying she wants to keep Daniel on her lap before others get their turn. Runa demanded her turn loudly, refusing to wait. Vivi declared openly she wants to touch Daniel. No resolution yet; tension escalating."}
+ ],
+ "threads": [
+  {"id": "", "npc": "Vivi", "kind": "request", "text": "Vivi wants to touch Daniel — declared openly, not asking permission.", "status": "open"},
+  {"id": "", "npc": "Runa", "kind": "request", "text": "","status":"open"}
+ ],
+ "" : {
+  }
+}
+{
+ id: "",
+ npc: Runa,
+ kind: request,
+ text: Runa demanded her turn with Daniel now — refuses to wait in order.
+ status:
+ open
+}
+
+{
+
+}
+{
+ id:
+ ,
+ npc:
+ Vivi, Mira, Runa,
+ kind:
+
+ }
+ ]
+ "agendas": [
+ ],
+ "npc_locations": [
+  {"npc": "Mira", "place": "University Board Game Club — Table Center (on Daniel's lap)", "activity": "Squeezing around Daniel's cock filled with cum; one hand on his chest, other gripping crescent marks on his bare skin; hips rolling deliberate against his thighs"},
+  {"npc": "Runa", "place": "University Board Game Club — Table Center (pressed against Mira and Daniel)", "activity": "Compact frame slammed forward into Mira's back; palm sliding lower on Daniel's stomach tracing muscle ridge; other fist gripping chair arm, demanding her turn loudly"},
+  {"npc": "Vivi", "place": "University Board Game Club — Table Center (beside the chair)", "activity": "Stepped closer beside chair; hand locked on Daniel's wrist with thumb dragging slow across knuckles; declaring she wants to touch Daniel without asking permission"}
+ ],
+   {
+     }
+  },
+ ]
+  [
+    {
+      npc: Vivi,
+      place: University Board Game Club — Table Center (beside the chair),
+      activity: Stepped closer beside chair; hand locked on Daniel's wrist with thumb dragging slow across knuckles; declaring she wants to touch Daniel without asking permission
+    },
+        {
+          npc:
+            Mira,
+          place:
+            University Board Game Club — Table Center (on Daniel's lap),
+          activity:
+            Squeezing around Daniel's cock filled with cum; one hand on his chest, other gripping crescent marks on his bare skin; hips rolling deliberate against his thighs
+        },
+    {
+      npc: Runa,
+      place: University Board Game Club — Table Center (pressed against Mira and Daniel),
+      activity: Compact frame slammed forward into Mira's back; palm sliding lower on Daniel's stomach tracing muscle ridge; other fist gripping chair arm, demanding her turn loudly
+    }
+  ],
+ "npc_status": [
+  {"npc": "Mira", "aware": "", "fibs": "", "circle": "", "body": ""},
+  {"npc": "Runa", "aware": "", "fibs": "", "" : ""}
+ ],
+   {
+     npc: Runa,
+     aware:
+     ,
+     fibs: ,
+     circle:
+   }
+ },
+   {
+      npc: Runa,
+      body:
+        ""
+    }
+  ],
+ "thoughts": [
+  {"npc": "Mira", "text": "He looked at her. I know he did. But he stayed inside me — did not move away. I am not letting go until he says so. He is mine in this moment even if they are all here."},
+  {"npc": "Runa", "text": "My turn my turn MY TURN — I do not care about the order or the cards or any of it. He is OURS tonight. All of us. I am touching him right now and that is enough to start."},
+  {"npc": "Vivi", "text": "I can feel his warmth through his skin still holding hers — Mira and Runa both pressed around him. I want to be close too. Not asking permission anymore because he looked at me and he stayed."}
+ ],
+ "physics": {
+  "env": "-6°C overcast outside; room sealed, stale air thick with sex smell and body heat from four people packed together; mechanical timer hum continuing beneath everything",
+  "layout": "Mira seated on Daniel's lap at Table Center, hips forward; Runa compact frame pressed against Mira's back with palm flat on Daniel's stomach reaching around her; Vivi standing close beside the chair to Daniel's side, hand locked on his wrist. All four clustered tightly around the single chair. Board and table directly ahead of Daniel."
+ }
+}
