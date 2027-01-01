@@ -21,7 +21,7 @@
  */
 import { getContext, extension_settings } from '../../../extensions.js';
 import { eventSource, event_types, extension_prompt_roles, extension_prompt_types, saveSettingsDebounced } from '../../../../script.js';
-import { esc, isObj, asArr, clamp, withTimeout, newDebug, recordDebugAttempt, row, chk, nin, sel, grp, matchName, nameTokens, extractJsonObjectLoose } from './util.js';
+import { esc, isObj, asArr, clamp, withTimeout, newDebug, resetDebugAttempts, recordDebugAttempt, row, chk, nin, sel, grp, matchName, nameTokens, extractJsonObjectLoose } from './util.js';
 import { REG_DEFAULTS, regActive, regPlan, regResolveName, regMergeEntity, regDeleteEntity, bindRegistryHost, bindRegistryActions, registrySettingsHtml, bindRegistrySettings, regGet, regSave, regEmpty, regInject, regSchedule, regOnChatChanged, regMigrateSettings, regWarnOldPlugin, regRerender, regDebug, regBadge, regStamp, registryBody, regHoldRender } from './registry.js';
 export * from './registry.js';
 
@@ -2163,10 +2163,7 @@ async function askJson({ system, user, keys, schema, accept, dbg }) {
     let useSchema = !!schema;
     const attempts = Math.max(0, cfg.retries | 0) + 1;
     // A new extraction pass must not inherit diagnostics from a previous pass.
-    dbg.attempts = 0;
-    dbg.error = '';
-    dbg.raw = '';
-    dbg.attemptLog = [];
+    resetDebugAttempts(dbg);
     for (let a = 0; a < attempts; a++) {
         dbg.attempts = a + 1;
         let raw = '';
