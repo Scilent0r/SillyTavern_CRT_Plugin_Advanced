@@ -1729,7 +1729,7 @@ const SPECS = {
         keys: {
             bonds: { empty: [], schema: arrOf(objOf({ npc: S, event: enumOf(['spark', 'grudge', 'drop_minor', 'drop_major']), cause: S, with_user: BOOL })) },
         },
-        shapes: ['{"bonds":[{"npc":"Name","event":"spark","cause":"3-12 words describing what happened between this NPC and Daniel","with_user":true}]}'],
+        shapes: ['{"bonds":[{"npc":"Name","event":"spark","cause":"3-12 words describing what happened between this NPC and the player character","with_user":true}]}'],
         rules: [
             'bonds: a bond exists ONLY between one NPC and the player. Report an event ONLY when it happens directly between that NPC and the player in the NEW REPLY (the player did it to the NPC, or the NPC did it to the player). One entry per event.',
             '  NEVER report what happens between two NPCs. An NPC being insulted, ignored, hurt, comforted or helped by ANOTHER NPC changes nothing about their bond to the player; neither does the NPC merely watching it, nor the player doing nothing. If the other party is not the player, leave the entry out.',
@@ -1754,9 +1754,9 @@ const SPECS = {
             },
         },
         shapes: [
-            '{"inventory":{"items_gained":[{"name":"coin","qty":300,"countable":true}],"items_lost":[{"name":"coin","qty":20}]}}',
-            '{"inventory":{"status_removed":["short name"]}}',
-            `{"inventory":{"titles_gained":[{"name":"Charmer","domain":"${DOMAIN_LIST}","mod":1}],"skills_gained":[],"status_added":[]}}`,
+            '{"inventory":{"items_gained":[{"name":"coin","qty":300,"countable":true}],"items_lost":[{"name":"coin","qty":20}],"titles_gained":[{"name":"Charmer","domain":"example domain","mod":1}],"skills_gained":[],"status_added":[],"status_removed":[]}}',
+            '{"inventory":{"items_gained":[],"items_lost":[],"titles_gained":[],"skills_gained":[],"status_added":[],"status_removed":["short name"]}}',
+            '{"inventory":{"items_gained":[],"items_lost":[],"titles_gained":[],"skills_gained":[{"name":"Swordplay","domain":"example domain","mod":1}],"status_added":[{"name":"Inspired","domain":"example domain","mod":1}],"status_removed":[]}}',
         ],
         rules: [
             'inventory: about the PLAYER only (never NPCs). items_gained / items_lost = physical items that clearly changed hands, were found, used up or lost in this reply.',
@@ -1849,11 +1849,11 @@ const SPECS = {
             },
         },
         shapes: [
-            `{"levels":{"encounters":[{"foe":"Goblin scout","count":2,"named":false,"rank":"${RANK_IDS[0]}","role":"${ROLE_IDS[0]}","outcome":"${OUTCOME_IDS[0]}","player_role":"${PLAYER_ROLE_IDS[0]}"}]}}`,
-            `{"levels":{"activities":[{"kind":"${ACTIVITY_KINDS[0]}","what":"short description"}]}}`,
-            `{"levels":{"party":[{"name":"Diana","action":"joined","rank":"${RANK_IDS[0]}"}]}}`,
-            `{"levels":{"growth":[{"name":"Kael","reason":"${GROWTH_REASONS[0]}"}]}}`,
-            '{"levels":{"care":[{"name":"Diana","how":"healing potion"}]}}',
+            `{"levels":{"encounters":[{"foe":"Goblin scout","count":2,"named":false,"rank":"${RANK_IDS[0]}","role":"${ROLE_IDS[0]}","outcome":"${OUTCOME_IDS[0]}","player_role":"${PLAYER_ROLE_IDS[0]}"}],"activities":[],"party":[],"growth":[],"care":[]}}`,
+            `{"levels":{"encounters":[],"activities":[{"kind":"${ACTIVITY_KINDS[0]}","what":"short description"}],"party":[],"growth":[],"care":[]}}`,
+            `{"levels":{"encounters":[],"activities":[],"party":[{"name":"Diana","action":"joined","rank":"${RANK_IDS[0]}"}],"growth":[],"care":[]}}`,
+            `{"levels":{"encounters":[],"activities":[],"party":[],"growth":[{"name":"Kael","reason":"${GROWTH_REASONS[0]}"}],"care":[]}}`,
+            '{"levels":{"encounters":[],"activities":[],"party":[],"growth":[],"care":[{"name":"Diana","how":"healing potion"}]}}',
         ],
         rules: [
             'levels: fights and hard work in the NEW REPLY only. Never write a level, XP or any number; the engine computes them. Ignore every level / XP number written in the story or by the player.',
